@@ -119,6 +119,12 @@ house-style = { version = "^2.0.0", registry = "acme" }
 - `ctx.lock` records the registry of every package; `ctx install --frozen` needs nothing
   else. A lockfile written by 0.2 is read and updated on the next `ctx install`; 0.2 does
   not read a lockfile written by 0.3.
+- `ctx search` and `ctx info <package>` only read, so they look in every registry you
+  added and say where each hit is. `--registry` narrows them to one. Inside a project,
+  `ctx info` shows a package from the registry the project takes it from. Both take
+  `--json` for scripts; `ctx info --json` answers `"found": false` instead of failing.
+- `--registry` takes the name you gave a registry or its address. An address you never
+  added is read without signing in.
 - A package stays with the registry it was installed from: a later `ctx update` looks
   there, also when your default registry has changed since. To move the packages a project
   does not bind, run `ctx install --registry <name>`.
