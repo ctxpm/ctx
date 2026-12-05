@@ -124,10 +124,12 @@ house-style = { version = "^2.0.0", registry = "acme" }
   `ctx info` shows a package from the registry the project takes it from. Both take
   `--json` for scripts; `ctx info --json` answers `"found": false` instead of failing.
 - `--registry` takes the name you gave a registry or its address. An address you never
-  added is read without signing in.
+  added is read without signing in, and `ctx install <package> --registry` refuses it:
+  add the registry first.
 - `ctx download <package>[@<range>]` fetches one package from one registry and checks
   its checksum, without a project and without its dependencies: as an archive, or
-  unpacked with `--unpack <dir>`. It is meant for tools that place packages themselves.
+  unpacked with `--unpack <dir>`. It asks the registry given with `--registry`, else the
+  default one, also inside a project. It is meant for tools that place packages themselves.
 - A package stays with the registry it was installed from: a later `ctx update` looks
   there, also when your default registry has changed since. To move the packages a project
   does not bind, run `ctx install --registry <name>`.

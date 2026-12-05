@@ -941,6 +941,14 @@ fn publish_install_update_and_access() {
         )
         .contains("is not one you added")
     );
+    // Binding a package writes a name for the registry into ctx.toml, and that name later
+    // picks a token: a registry that was not added does not get to choose it.
+    let unbound = tempfile::tempdir().unwrap();
+    assert!(
+        solo.fails(unbound.path(), &["install", &right, "--registry", second])
+            .contains("is not one you added")
+    );
+    assert!(!unbound.path().join("ctx.toml").exists());
     assert!(
         !read(solo.config.path().join("config.json")).contains("second-registry"),
         "a registry given by its address is not saved"

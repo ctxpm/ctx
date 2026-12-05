@@ -367,10 +367,6 @@ fn fetch_descriptor(source: &str) -> Result<Descriptor> {
 }
 
 /// Loads the configuration and makes sure the built-in registry of a release build is in it.
-fn load_config() -> Result<Config> {
-    load_config_for(true)
-}
-
 /// `needs_registry` is false for commands that only manage the list of registries: those
 /// must work on a machine that cannot reach the built-in one.
 fn load_config_for(needs_registry: bool) -> Result<Config> {
@@ -399,7 +395,9 @@ fn load_config_for(needs_registry: bool) -> Result<Config> {
 /// A registry may be given by its address without having been added: it is then known for
 /// this command only and read without signing in, as a project file may name one too.
 fn load_config_selecting(selected: Option<&str>) -> Result<Config> {
-    let mut config = load_config()?;
+    // With a registry given, the built-in one is not needed: failing to reach it must
+    // not stop a command that was pointed elsewhere.
+    let mut config = load_config_for(selected.is_none())?;
     if let Some(selected) = selected {
         let known =
             config.registries.contains_key(selected) || config.by_source(selected).is_some();
@@ -893,29 +891,9 @@ fn bind_to_registry(
     {
         return Ok(alias.clone());
     }
-    // A registry given by its address has no name yet: take the one it gives itself.
-    let name = if config.is_transient(&name) {
-        let own = entry
-            .descriptor
-            .name
-            .as_deref()
-            .map(slug)
-            .unwrap_or_default();
-        let base = if is_registry_name(&own) {
-            own
-        } else {
-            "registry".to_string()
-        };
-        let mut candidate = base.clone();
-        let mut number = 2;
-        while project.registries.contains_key(&candidate) {
-            candidate = format!("{base}-{number}");
-            number += 1;
-        }
-        candidate
-    } else {
-        name
-    };
+    // Binding writes a name for the registry into ctx.toml, and that name later picks a
+    // token (`CTX_TOKEN_<NAME>`). A registry that was not added must not get to choose it.
+    require_added(config, &name)?;
     if !is_registry_name(&name) {
         return Err(err(format!(
             "\"{name}\" cannot be used as a registry name in ctx.toml; add it to [registries] there under a name of lower-case letters, digits and \"-\""
@@ -1515,7 +1493,8 @@ fn pick_version(
                 range::matches(range, &info.version)
                     && (!info.yanked || info.version.to_string() == wanted.trim_start_matches('='))
             }
-            _ => !info.yanked,
+            // No range means the newest release, as `*` does.
+            _ => !info.yanked && info.version.pre.is_empty(),
         })
         .max_by(|a, b| a.version.cmp(&b.version))
         .ok_or_else(|| {
@@ -1534,15 +1513,10 @@ fn cmd_download(
     as_json: bool,
 ) -> Result<()> {
     let (name, wanted) = parse_spec(spec)?;
-    let dir = PathBuf::from(".");
-    let project = Project::load(&dir).unwrap_or_default();
-    let mut registries = Registries::new(registry_name, &project, &dir)?;
-    // One registry, as for installing: the one given, else the one this project takes the
-    // package from, else the default. Never the first of several that happens to have it.
-    let source = match sources_for_package(&registries, &dir, &name)?.as_slice() {
-        [only] => only.clone(),
-        _ => registries.default_source()?,
-    };
+    // No project is read: the same command fetches the same package wherever it runs. One
+    // registry, the one given or else the default; never the first that happens to have it.
+    let mut registries = Registries::new(registry_name, &Project::default(), Path::new("."))?;
+    let source = registries.default_source()?;
     let label = registries.label(&source);
 
     let fetched = registries.open(&source).and_then(|opened| {
@@ -1565,10 +1539,16 @@ fn cmd_download(
 
     let (key, path) = match unpack {
         Some(dest) => {
-            let occupied = fs::read_dir(dest)
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false);
-            if occupied || dest.is_file() {
+            // Only a destination that is not there counts as empty; one that cannot be
+            // listed is not known to be.
+            let occupied = match fs::read_dir(dest) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(err(format!("cannot read {}: {error}", dest.display())));
+                }
+            };
+            if occupied {
                 return Err(err(format!(
                     "{} is not empty; unpack into a directory that is empty or does not exist",
                     dest.display()
