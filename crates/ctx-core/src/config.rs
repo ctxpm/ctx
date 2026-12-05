@@ -3,7 +3,7 @@
 //! Lives in `$CTX_CONFIG_DIR`, else `$XDG_CONFIG_HOME/ctx`, else `~/.config/ctx`
 //! (`%APPDATA%\ctx` on Windows).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,10 @@ pub struct Config {
     /// is not added again.
     #[serde(default, skip_serializing_if = "is_false")]
     pub builtin_disabled: bool,
+    /// Names of registries that only exist for the running command: one that was given by
+    /// its address without ever being added. Never written to disk, and never signed in to.
+    #[serde(skip)]
+    pub transient: BTreeSet<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -138,11 +142,46 @@ impl Config {
     pub fn save(&self) -> Result<()> {
         write_private(
             &config_dir()?.join(CONFIG_FILE),
-            &serde_json::to_string_pretty(self)?,
+            &serde_json::to_string_pretty(&self.lasting())?,
         )
     }
 
-    /// The registry to use: the named one, else the default, else the only one.
+    /// The configuration without what only exists for the running command.
+    fn lasting(&self) -> Config {
+        let mut lasting = self.clone();
+        lasting
+            .registries
+            .retain(|name, _| !self.transient.contains(name));
+        if lasting
+            .default_registry
+            .as_ref()
+            .is_some_and(|name| self.transient.contains(name))
+        {
+            lasting.default_registry = None;
+        }
+        lasting
+    }
+
+    /// Whether a registry was only added for the running command.
+    pub fn is_transient(&self, name: &str) -> bool {
+        self.transient.contains(name)
+    }
+
+    /// Adds a registry for the running command only, under its address as its name.
+    pub fn add_transient(&mut self, source: &str, descriptor: Descriptor) -> String {
+        let name = normalise_source(source);
+        self.registries.insert(
+            name.clone(),
+            RegistryEntry {
+                source: name.clone(),
+                descriptor,
+            },
+        );
+        self.transient.insert(name.clone());
+        name
+    }
+
+    /// The registry to use: the one named or addressed, else the default, else the only one.
     pub fn registry(&self, name: Option<&str>) -> Result<(String, &RegistryEntry)> {
         let name = match name.or(self.default_registry.as_deref()) {
             Some(name) => name.to_string(),
@@ -160,12 +199,16 @@ impl Config {
                 ));
             }
         };
-        let entry = self.registries.get(&name).ok_or_else(|| {
+        // A name the user gave a registry, or else the address of one that was added.
+        if let Some(entry) = self.registries.get(&name) {
+            return Ok((name, entry));
+        }
+        let (name, entry) = self.by_source(&name).ok_or_else(|| {
             err(format!(
                 "unknown registry \"{name}\"; see `ctx registry list`"
             ))
         })?;
-        Ok((name, entry))
+        Ok((name.clone(), entry))
     }
 }
 
@@ -290,6 +333,40 @@ mod tests {
         };
         assert!(!removed.ensure_builtin(PUBLIC, never).unwrap());
         assert!(removed.registries.is_empty());
+    }
+
+    #[test]
+    fn finds_a_registry_by_name_or_by_address() {
+        let mut config = Config::default();
+        config
+            .registries
+            .insert("acme".into(), entry("https://registry.acme.example"));
+        assert_eq!(config.registry(Some("acme")).unwrap().0, "acme");
+        assert_eq!(
+            config
+                .registry(Some("https://registry.acme.example/"))
+                .unwrap()
+                .0,
+            "acme"
+        );
+        assert!(config.registry(Some("https://elsewhere.example")).is_err());
+
+        // One that was only given by its address is known for this command, not saved.
+        let name = config.add_transient("https://elsewhere.example/", descriptor("").unwrap());
+        assert_eq!(name, "https://elsewhere.example");
+        assert!(config.is_transient(&name) && !config.is_transient("acme"));
+        assert_eq!(
+            config
+                .registry(Some("https://elsewhere.example"))
+                .unwrap()
+                .0,
+            name
+        );
+        let saved = serde_json::to_string(&config.lasting()).unwrap();
+        assert!(
+            saved.contains("registry.acme.example") && !saved.contains("elsewhere"),
+            "{saved}"
+        );
     }
 
     #[test]

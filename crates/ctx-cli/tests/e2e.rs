@@ -860,6 +860,153 @@ fn publish_install_update_and_access() {
     );
     assert!(own_variable.ok, "{}", own_variable.all());
 
+    // --- Looking in every registry at once -----------------------------------------------
+    // Searching and showing only read, so they may look everywhere; each hit says where
+    // it is. Installing never does this.
+    let everywhere = duo.ok(cwd, &["search", &id.to_string()]).stdout;
+    let line_of = |name: &str| {
+        everywhere
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} is missing from:\n{everywhere}"))
+            .to_string()
+    };
+    assert!(line_of(&left).ends_with("(local)"), "{everywhere}");
+    assert!(line_of(&right).ends_with("(second)"), "{everywhere}");
+    let one = duo
+        .ok(cwd, &["search", &id.to_string(), "--registry", "second"])
+        .stdout;
+    assert!(
+        one.contains(&right) && !one.contains(&left) && !one.contains("(second)"),
+        "{one}"
+    );
+    let searched: Value =
+        serde_json::from_str(&duo.ok(cwd, &["search", &right, "--json"]).stdout).unwrap();
+    assert_eq!(searched["packages"][0]["name"], right.as_str());
+    assert_eq!(searched["packages"][0]["registry"]["name"], "second");
+    assert_eq!(searched["registries"].as_array().unwrap().len(), 2);
+
+    let shown: Value =
+        serde_json::from_str(&duo.ok(cwd, &["info", &right, "--json"]).stdout).unwrap();
+    assert_eq!(shown["found"], true);
+    assert_eq!(shown["results"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["results"][0]["registry"]["name"], "second");
+    let shown_version = &shown["results"][0]["versions"][0];
+    assert_eq!(shown_version["version"], "1.0.0");
+    assert_eq!(shown_version["dependencies"][&inner], "^1.0.0");
+    assert!(
+        shown_version["integrity"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-")
+    );
+    // Inside a project, a package is shown from the registry the project takes it from.
+    let in_project: Value =
+        serde_json::from_str(&duo.ok(&both, &["info", &left, "--json"]).stdout).unwrap();
+    assert_eq!(in_project["registries"].as_array().unwrap().len(), 1);
+    assert_eq!(in_project["results"][0]["registry"]["name"], "local");
+
+    // A registry can be given by its address, also one that was never added. That one is
+    // read without signing in, and cannot be signed in to before it is added.
+    let by_address: Value = serde_json::from_str(
+        &duo.ok(cwd, &["info", &right, "--registry", second, "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(by_address["results"][0]["registry"]["name"], "second");
+    let not_added: Value = serde_json::from_str(
+        &solo
+            .ok(cwd, &["info", &right, "--registry", second, "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(not_added["found"], false, "an answer, not a failure");
+    // Not even the general token goes to an address that was only typed on a command.
+    let with_token = solo.run_with(
+        cwd,
+        &["info", &right, "--registry", second, "--json"],
+        &[("CTX_TOKEN", "not-a-real-token")],
+    );
+    let with_token: Value = serde_json::from_str(&with_token.stdout).unwrap();
+    assert_eq!(with_token["registries"][0]["signedIn"], false);
+    assert_eq!(not_added["registries"][0]["signedIn"], false);
+    assert!(
+        solo.fails(cwd, &["info", &right, "--registry", second])
+            .contains("is not one you added")
+    );
+    assert!(
+        solo.fails(
+            cwd,
+            &["login", "--registry", second, "--dev-email", &bob_email]
+        )
+        .contains("is not one you added")
+    );
+    // Binding a package writes a name for the registry into ctx.toml, and that name later
+    // picks a token: a registry that was not added does not get to choose it.
+    let unbound = tempfile::tempdir().unwrap();
+    assert!(
+        solo.fails(unbound.path(), &["install", &right, "--registry", second])
+            .contains("is not one you added")
+    );
+    assert!(!unbound.path().join("ctx.toml").exists());
+    assert!(
+        !read(solo.config.path().join("config.json")).contains("second-registry"),
+        "a registry given by its address is not saved"
+    );
+
+    // --- Fetching one package without installing it --------------------------------------
+    // For a tool that places packages itself: no project file, and the dependencies of
+    // the package are not followed (here `right` needs `inner`).
+    let fetch = tempfile::tempdir().unwrap();
+    let fetched: Value = serde_json::from_str(
+        &duo.ok(
+            fetch.path(),
+            &[
+                "download",
+                &right,
+                "--registry",
+                second,
+                "--unpack",
+                "out",
+                "--json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(fetched["version"], "1.0.0");
+    assert_eq!(fetched["registry"]["name"], "second");
+    assert_eq!(fetched["dependencies"][&inner], "^1.0.0");
+    assert!(fetch.path().join("out/manifest.json").is_file());
+    assert!(
+        !fetch.path().join("ctx.toml").exists() && !fetch.path().join("ctx.lock").exists(),
+        "downloading leaves no project behind"
+    );
+    assert!(
+        duo.fails(
+            fetch.path(),
+            &["download", &right, "--registry", second, "--unpack", "out"]
+        )
+        .contains("is not empty")
+    );
+    duo.ok(
+        fetch.path(),
+        &["download", &format!("{right}@^1.0.0"), "--registry", second],
+    );
+    assert!(fetch.path().join(format!("{right}-1.0.0.tgz")).is_file());
+    assert!(
+        duo.fails(
+            fetch.path(),
+            &["download", &format!("{right}@^9.0.0"), "--registry", second]
+        )
+        .contains("matches ^9.0.0")
+    );
+    // Someone who cannot read the package gets nothing, and is told how to sign in.
+    assert!(
+        solo.fails(fetch.path(), &["download", &right, "--registry", second])
+            .contains("was not found")
+    );
+
     // --- An expired session is refreshed without a new login ---------------------------
     let credentials_path = reader.config.path().join("credentials.json");
     let mut credentials: Value = serde_json::from_str(&read(credentials_path.clone())).unwrap();

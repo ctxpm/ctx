@@ -30,9 +30,9 @@ use serde_json::{Value, json};
     propagate_version = true
 )]
 struct Cli {
-    /// Registry to use instead of the default; with `install <package>`, the registry
-    /// those packages come from
-    #[arg(long, global = true, value_name = "NAME")]
+    /// Registry to use instead of the default, by the name you gave it or by its address;
+    /// with `install <package>`, the registry those packages come from
+    #[arg(long, global = true, value_name = "NAME|ADDRESS")]
     registry: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -81,10 +81,41 @@ enum Command {
         #[command(flatten)]
         project: ProjectArgs,
     },
-    /// Show a package and its versions
-    Info { package: String },
-    /// List the packages you can read, optionally filtered
-    Search { query: Option<String> },
+    /// Show a package and its versions, from every registry you added that has it
+    Info {
+        package: String,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the packages you can read in the registries you added, optionally filtered
+    Search {
+        query: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch one package from a registry without installing it: no project, no
+    /// dependencies. For tools that place packages themselves
+    Download {
+        /// <name> or <name>@<version or range>
+        spec: String,
+        /// Directory to write <name>-<version>.tgz to
+        #[arg(
+            short,
+            long,
+            value_name = "DIR",
+            default_value = ".",
+            conflicts_with = "unpack"
+        )]
+        output: PathBuf,
+        /// Unpack the package into this directory instead; it must be empty or not exist
+        #[arg(long, value_name = "DIR")]
+        unpack: Option<PathBuf>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Build a package archive from a directory
     Pack {
         dir: PathBuf,
@@ -336,10 +367,6 @@ fn fetch_descriptor(source: &str) -> Result<Descriptor> {
 }
 
 /// Loads the configuration and makes sure the built-in registry of a release build is in it.
-fn load_config() -> Result<Config> {
-    load_config_for(true)
-}
-
 /// `needs_registry` is false for commands that only manage the list of registries: those
 /// must work on a machine that cannot reach the built-in one.
 fn load_config_for(needs_registry: bool) -> Result<Config> {
@@ -364,12 +391,55 @@ fn load_config_for(needs_registry: bool) -> Result<Config> {
     Ok(config)
 }
 
+/// Loads the configuration for a command that was pointed at a registry with `--registry`.
+/// A registry may be given by its address without having been added: it is then known for
+/// this command only and read without signing in, as a project file may name one too.
+fn load_config_selecting(selected: Option<&str>) -> Result<Config> {
+    // With a registry given, the built-in one is not needed: failing to reach it must
+    // not stop a command that was pointed elsewhere.
+    let mut config = load_config_for(selected.is_none())?;
+    if let Some(selected) = selected {
+        let known =
+            config.registries.contains_key(selected) || config.by_source(selected).is_some();
+        if !known && (is_url(selected) || Path::new(selected).is_file()) {
+            let descriptor = fetch_descriptor(selected)?;
+            config.add_transient(selected, descriptor);
+        }
+    }
+    Ok(config)
+}
+
+/// The token for the registry a command was pointed at. A registry that was only given by
+/// its address gets none, not even `CTX_TOKEN`: a secret goes to a registry the user
+/// added, never to an address that merely appeared on a command line.
+fn selected_token(
+    http: &Client,
+    config: &Config,
+    name: &str,
+    descriptor: &Descriptor,
+) -> Result<Option<String>> {
+    if config.is_transient(name) {
+        return Ok(None);
+    }
+    token_for(http, Some(name), None, descriptor, true)
+}
+
+/// Refuses to sign in to, or out of, a registry that was only given by its address.
+fn require_added(config: &Config, name: &str) -> Result<()> {
+    if config.is_transient(name) {
+        return Err(err(format!(
+            "the registry at {name} is not one you added; run `ctx registry add {name}` first"
+        )));
+    }
+    Ok(())
+}
+
 /// The one registry a command that does not look at a project works against.
 fn open_registry(selected: Option<&str>) -> Result<Registry> {
-    let config = load_config()?;
+    let config = load_config_selecting(selected)?;
     let (name, entry) = config.registry(selected)?;
     let http = http()?;
-    let token = token_for(&http, Some(&name), None, &entry.descriptor, true)?;
+    let token = selected_token(&http, &config, &name, &entry.descriptor)?;
     Ok(Registry::new(http, entry.descriptor.clone(), token))
 }
 
@@ -410,7 +480,7 @@ struct Registries {
 impl Registries {
     fn new(selected: Option<&str>, project: &Project, dir: &Path) -> Result<Registries> {
         Ok(Registries {
-            config: load_config()?,
+            config: load_config_selecting(selected)?,
             http: http()?,
             selected: selected.map(str::to_string),
             token_for: None,
@@ -443,6 +513,26 @@ impl Registries {
         Ok(normalise_source(&entry.source))
     }
 
+    /// The registries a command that only reads looks in: the one given with --registry,
+    /// else every registry the user added, the default one first.
+    fn all_sources(&self) -> Result<Vec<String>> {
+        if self.selected.is_some() {
+            return Ok(vec![self.default_source()?]);
+        }
+        if self.config.registries.is_empty() {
+            // Says how to add one.
+            self.config.registry(None)?;
+        }
+        let mut sources: Vec<String> = self.default_source().into_iter().collect();
+        for entry in self.config.registries.values() {
+            let source = normalise_source(&entry.source);
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        Ok(sources)
+    }
+
     /// Normalised address of the registry the project binds a package to.
     fn source_of(&self, wanted: &Wanted) -> Result<String> {
         match wanted.registry() {
@@ -472,7 +562,11 @@ impl Registries {
                 .find(|(_, source)| normalise_source(&self.absolute(source)) == key)
                 .map(|(alias, _)| alias.clone());
             let selected = self.receives_general_token(&key);
-            let opened = match self.config.by_source(&key) {
+            let added = self
+                .config
+                .by_source(&key)
+                .filter(|(name, _)| !self.config.is_transient(name));
+            let opened = match added {
                 Some((name, entry)) => {
                     let token = token_for(
                         &self.http,
@@ -494,7 +588,13 @@ impl Registries {
                 None => {
                     // A registry the project names but the user never added: readable
                     // without signing in, which shows its public packages only.
-                    let descriptor = fetch_descriptor(&key)?;
+                    let descriptor = match self.config.by_source(&key) {
+                        Some((_, entry)) => entry.descriptor.clone(),
+                        None => fetch_descriptor(&key)?,
+                    };
+                    // Never the general token: nobody chose this registry as its
+                    // recipient by adding it. Only a token named after the project's
+                    // own alias for it.
                     let token = token_for(&self.http, None, alias.as_deref(), &descriptor, false)?;
                     let name = alias.as_deref().unwrap_or("<name>");
                     let hint = token.is_none().then(|| {
@@ -528,7 +628,11 @@ impl Registries {
 
     /// The user's name for the registry at an address, else the project's, else the address.
     fn label(&self, source: &str) -> String {
-        if let Some((name, _)) = self.config.by_source(source) {
+        if let Some((name, _)) = self
+            .config
+            .by_source(source)
+            .filter(|(name, _)| !self.config.is_transient(name))
+        {
             return name.clone();
         }
         let key = normalise_source(source);
@@ -787,6 +891,9 @@ fn bind_to_registry(
     {
         return Ok(alias.clone());
     }
+    // Binding writes a name for the registry into ctx.toml, and that name later picks a
+    // token (`CTX_TOKEN_<NAME>`). A registry that was not added must not get to choose it.
+    require_added(config, &name)?;
     if !is_registry_name(&name) {
         return Err(err(format!(
             "\"{name}\" cannot be used as a registry name in ctx.toml; add it to [registries] there under a name of lower-case letters, digits and \"-\""
@@ -870,7 +977,7 @@ fn cmd_install(registry_name: Option<&str>, args: InstallArgs) -> Result<()> {
         Some(registry) if !args.packages.is_empty() => (
             Some(bind_to_registry(
                 &mut project,
-                &load_config()?,
+                &load_config_selecting(Some(registry))?,
                 registry,
                 &dir,
             )?),
@@ -1060,81 +1167,416 @@ fn cmd_outdated(registry_name: Option<&str>, dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_info(registry_name: Option<&str>, name: &str) -> Result<()> {
-    let registry = open_registry(registry_name)?;
-    let package = registry.package(name)?.ok_or_else(|| {
-        err(format!(
-            "package \"{name}\" was not found, or you do not have access to it"
-        ))
-    })?;
-    println!("{} [{}] {}", package.name, package.kind, package.visibility);
-    if !package.description.is_empty() {
-        println!("{}", package.description);
+/// What a read-only command found out about one registry it looked in.
+struct Looked {
+    label: String,
+    address: String,
+    signed_in: bool,
+    error: Option<String>,
+}
+
+fn looked_json(looked: &[Looked]) -> Value {
+    looked
+        .iter()
+        .map(|registry| {
+            json!({
+                "name": registry.label,
+                "address": registry.address,
+                "signedIn": registry.signed_in,
+                "error": registry.error,
+            })
+        })
+        .collect()
+}
+
+/// A registry that could not be read: an error when it was the only one asked, else a
+/// warning, so that the others still answer.
+fn unreadable(looked: &mut Looked, error: Error, alone: bool) -> Result<()> {
+    if alone {
+        return Err(error);
     }
-    for (tag, version) in &package.dist_tags {
-        println!("{tag}: {version}");
+    eprintln!(
+        "warning: cannot read the registry \"{}\": {error}",
+        looked.label
+    );
+    looked.error = Some(error.to_string());
+    Ok(())
+}
+
+fn version_json(info: &VersionInfo) -> Value {
+    json!({
+        "version": info.version.to_string(),
+        "type": info.kind,
+        "yanked": info.yanked,
+        "integrity": info.integrity,
+        "size": info.size,
+        "dependencies": info.dependencies,
+        "publishedAt": info.published_at,
+        "publishedBy": info.published_by,
+    })
+}
+
+/// The registries to look in for one package: where this project takes it from when it
+/// does, else every registry the user added.
+fn sources_for_package(registries: &Registries, dir: &Path, name: &str) -> Result<Vec<String>> {
+    if registries.selected.is_none() {
+        // What was installed says where it came from; a lockfile of version 1 records no
+        // registry, which means the default one.
+        if let Some(locked) = Lockfile::load(dir)
+            .ok()
+            .and_then(|lockfile| lockfile.packages.get(name).cloned())
+        {
+            return Ok(vec![if locked.registry.is_empty() {
+                registries.default_source()?
+            } else {
+                normalise_source(&registries.absolute(&locked.registry))
+            }]);
+        }
+        // Else what the project asks for: its binding, or the default registry.
+        if let Some(wanted) = Project::load(dir)
+            .ok()
+            .and_then(|project| project.packages.get(name).cloned())
+        {
+            return Ok(vec![registries.source_of(&wanted)?]);
+        }
     }
-    // Only maintainers can see who maintains a package.
-    if let Some(access) = registry.access(name)? {
-        println!("maintainers: {}", access.maintainers.join(", "));
+    registries.all_sources()
+}
+
+fn cmd_info(registry_name: Option<&str>, name: &str, as_json: bool) -> Result<()> {
+    let dir = PathBuf::from(".");
+    let project = Project::load(&dir).unwrap_or_default();
+    let mut registries = Registries::new(registry_name, &project, &dir)?;
+    let sources = sources_for_package(&registries, &dir, name)?;
+    let alone = sources.len() == 1;
+
+    struct Found {
+        looked: usize,
+        package: ctx_core::registry::PackageInfo,
+        maintainers: Option<Vec<String>>,
+        versions: Vec<VersionInfo>,
     }
-    println!("versions:");
-    for info in registry.versions(name)?.unwrap_or_default() {
-        let dependencies = if info.dependencies.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "  needs {}",
-                info.dependencies
-                    .iter()
-                    .map(|(name, wanted)| format!("{name}@{wanted}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+    let mut looked: Vec<Looked> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    for source in &sources {
+        let mut entry = Looked {
+            label: registries.label(source),
+            address: source.clone(),
+            signed_in: false,
+            error: None,
         };
+        // Whether someone is signed in is known once the registry is open, also when
+        // reading from it then fails.
+        let read = registries.open(source).and_then(|opened| {
+            let registry = &opened.registry;
+            entry.signed_in = registry.is_signed_in();
+            let Some(package) = registry.package(name)? else {
+                return Ok(None);
+            };
+            // Only maintainers can see who maintains a package.
+            let maintainers = registry.access(name)?.map(|access| access.maintainers);
+            let versions = registry.versions(name)?.unwrap_or_default();
+            Ok(Some((package, maintainers, versions)))
+        });
+        match read {
+            Ok(result) => {
+                if let Some((package, maintainers, versions)) = result {
+                    found.push(Found {
+                        looked: looked.len(),
+                        package,
+                        maintainers,
+                        versions,
+                    });
+                }
+            }
+            Err(error) => unreadable(&mut entry, error, alone)?,
+        }
+        looked.push(entry);
+    }
+
+    if as_json {
+        let results: Vec<Value> = found
+            .iter()
+            .map(|hit| {
+                let registry = &looked[hit.looked];
+                json!({
+                    "registry": { "name": registry.label, "address": registry.address },
+                    "name": hit.package.name,
+                    "type": hit.package.kind,
+                    "description": hit.package.description,
+                    "visibility": hit.package.visibility,
+                    "distTags": hit.package.dist_tags,
+                    "maintainers": hit.maintainers,
+                    "versions": hit.versions.iter().map(version_json).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
         println!(
-            "  {}{}{}{dependencies}",
-            info.version,
-            if info.yanked { "  (yanked)" } else { "" },
-            info.published_by
-                .as_deref()
-                .map(|by| format!("  by {by}"))
-                .unwrap_or_default(),
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "name": name,
+                "found": !results.is_empty(),
+                "results": results,
+                "registries": looked_json(&looked),
+            }))?
         );
+        return Ok(());
+    }
+
+    if found.is_empty() {
+        return Err(registries.explain(err(format!(
+            "package \"{name}\" was not found, or you do not have access to it"
+        ))));
+    }
+    // Where a package is only needs saying when more than one registry was asked.
+    let several = !alone;
+    for (index, hit) in found.iter().enumerate() {
+        if several {
+            if index > 0 {
+                println!();
+            }
+            let registry = &looked[hit.looked];
+            println!("registry: {} ({})", registry.label, registry.address);
+        }
+        let package = &hit.package;
+        println!("{} [{}] {}", package.name, package.kind, package.visibility);
+        if !package.description.is_empty() {
+            println!("{}", package.description);
+        }
+        for (tag, version) in &package.dist_tags {
+            println!("{tag}: {version}");
+        }
+        if let Some(maintainers) = &hit.maintainers {
+            println!("maintainers: {}", maintainers.join(", "));
+        }
+        println!("versions:");
+        for info in &hit.versions {
+            let dependencies = if info.dependencies.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  needs {}",
+                    info.dependencies
+                        .iter()
+                        .map(|(name, wanted)| format!("{name}@{wanted}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            println!(
+                "  {}{}{}{dependencies}",
+                info.version,
+                if info.yanked { "  (yanked)" } else { "" },
+                info.published_by
+                    .as_deref()
+                    .map(|by| format!("  by {by}"))
+                    .unwrap_or_default(),
+            );
+        }
     }
     Ok(())
 }
 
-fn cmd_search(registry_name: Option<&str>, query: Option<String>) -> Result<()> {
-    let registry = open_registry(registry_name)?;
+fn cmd_search(registry_name: Option<&str>, query: Option<String>, as_json: bool) -> Result<()> {
+    let dir = PathBuf::from(".");
+    let mut registries = Registries::new(registry_name, &Project::default(), &dir)?;
+    let sources = registries.all_sources()?;
+    let alone = sources.len() == 1;
     let needle = query.unwrap_or_default().to_lowercase();
-    let packages: Vec<_> = registry
-        .packages()?
-        .into_iter()
-        .filter(|package| {
-            needle.is_empty()
-                || package.name.contains(&needle)
-                || package.description.to_lowercase().contains(&needle)
-        })
-        .collect();
-    if packages.is_empty() {
+
+    let mut looked: Vec<Looked> = Vec::new();
+    let mut hits: Vec<(usize, ctx_core::registry::PackageInfo)> = Vec::new();
+    for source in &sources {
+        let mut entry = Looked {
+            label: registries.label(source),
+            address: source.clone(),
+            signed_in: false,
+            error: None,
+        };
+        let read = registries.open(source).and_then(|opened| {
+            entry.signed_in = opened.registry.is_signed_in();
+            opened.registry.packages()
+        });
+        match read {
+            Ok(packages) => {
+                hits.extend(
+                    packages
+                        .into_iter()
+                        .filter(|package| {
+                            needle.is_empty()
+                                || package.name.contains(&needle)
+                                || package.description.to_lowercase().contains(&needle)
+                        })
+                        .map(|package| (looked.len(), package)),
+                );
+            }
+            Err(error) => unreadable(&mut entry, error, alone)?,
+        }
+        looked.push(entry);
+    }
+
+    if as_json {
+        let packages: Vec<Value> = hits
+            .iter()
+            .map(|(index, package)| {
+                let registry = &looked[*index];
+                json!({
+                    "registry": { "name": registry.label, "address": registry.address },
+                    "name": package.name,
+                    "type": package.kind,
+                    "description": package.description,
+                    "visibility": package.visibility,
+                    "latest": package.latest,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "packages": packages,
+                "registries": looked_json(&looked),
+            }))?
+        );
+        return Ok(());
+    }
+
+    if hits.is_empty() {
+        let signed_out: Vec<&str> = looked
+            .iter()
+            .filter(|registry| !registry.signed_in && registry.error.is_none())
+            .map(|registry| registry.label.as_str())
+            .collect();
         println!(
             "No packages found{}.",
-            if registry.is_signed_in() {
-                ""
-            } else {
-                " (you are not signed in; only public packages are visible)"
+            match (alone, signed_out.is_empty()) {
+                (_, true) => String::new(),
+                (true, false) =>
+                    " (you are not signed in; only public packages are visible)".to_string(),
+                (false, false) => format!(
+                    " (not signed in to {}; only public packages are visible there)",
+                    signed_out.join(", ")
+                ),
             }
         );
     }
-    for package in packages {
+    for (index, package) in &hits {
+        // Where a package lives only needs saying when more than one registry was asked.
+        let from = if alone {
+            String::new()
+        } else {
+            format!("  ({})", looked[*index].label)
+        };
         println!(
-            "{} {} [{}] {}  {}",
+            "{} {} [{}] {}  {}{from}",
             package.name,
             package.latest.as_deref().unwrap_or("-"),
             package.kind,
             package.visibility,
             package.description
+        );
+    }
+    Ok(())
+}
+
+/// The version of a package a spec asks for: the newest one its range allows. A yanked
+/// version is only taken when it is asked for exactly.
+fn pick_version(
+    name: &str,
+    wanted: Option<&str>,
+    versions: Vec<VersionInfo>,
+) -> Result<VersionInfo> {
+    let range = wanted.map(range::parse).transpose()?;
+    versions
+        .into_iter()
+        .filter(|info| match (&range, wanted) {
+            (Some(range), Some(wanted)) => {
+                range::matches(range, &info.version)
+                    && (!info.yanked || info.version.to_string() == wanted.trim_start_matches('='))
+            }
+            // No range means the newest release, as `*` does.
+            _ => !info.yanked && info.version.pre.is_empty(),
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+        .ok_or_else(|| {
+            err(match wanted {
+                Some(wanted) => format!("no version of \"{name}\" matches {wanted}"),
+                None => format!("\"{name}\" has no version that can be downloaded"),
+            })
+        })
+}
+
+fn cmd_download(
+    registry_name: Option<&str>,
+    spec: &str,
+    output: &Path,
+    unpack: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let (name, wanted) = parse_spec(spec)?;
+    // No project is read: the same command fetches the same package wherever it runs. One
+    // registry, the one given or else the default; never the first that happens to have it.
+    let mut registries = Registries::new(registry_name, &Project::default(), Path::new("."))?;
+    let source = registries.default_source()?;
+    let label = registries.label(&source);
+
+    let fetched = registries.open(&source).and_then(|opened| {
+        let versions = opened.registry.versions(&name)?.ok_or_else(|| {
+            err(format!(
+                "package \"{name}\" was not found in the registry \"{label}\", or you do not have access to it"
+            ))
+        })?;
+        let info = pick_version(&name, wanted.as_deref(), versions)?;
+        let bytes = opened.registry.download(&info.artifact)?;
+        Ok((info, bytes))
+    });
+    let (info, bytes) = fetched.map_err(|error| registries.explain(error))?;
+    if archive::integrity(&bytes) != info.integrity {
+        return Err(err(format!(
+            "the archive of {name}@{} does not match the checksum the registry recorded; nothing was written",
+            info.version
+        )));
+    }
+
+    let (key, path) = match unpack {
+        Some(dest) => {
+            // Only a destination that is not there counts as empty; one that cannot be
+            // listed is not known to be.
+            let occupied = match fs::read_dir(dest) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(err(format!("cannot read {}: {error}", dest.display())));
+                }
+            };
+            if occupied {
+                return Err(err(format!(
+                    "{} is not empty; unpack into a directory that is empty or does not exist",
+                    dest.display()
+                )));
+            }
+            archive::unpack(&bytes, &info.archive_prefix, dest)?;
+            ("directory", dest.to_path_buf())
+        }
+        None => {
+            fs::create_dir_all(output).context(format!("cannot create {}", output.display()))?;
+            let file = output.join(format!("{name}-{}.tgz", info.version));
+            fs::write(&file, &bytes).context(format!("cannot write {}", file.display()))?;
+            ("archive", file)
+        }
+    };
+
+    if as_json {
+        let mut result = version_json(&info);
+        result["name"] = json!(name);
+        result["registry"] = json!({ "name": label, "address": source });
+        result["archivePrefix"] = json!(info.archive_prefix);
+        result[key] = json!(path.to_string_lossy());
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "{name}@{} from \"{label}\" -> {}",
+            info.version,
+            path.display()
         );
     }
     Ok(())
@@ -1519,8 +1961,9 @@ fn cmd_registry(command: RegistryCommand) -> Result<()> {
 }
 
 fn cmd_login(registry_name: Option<&str>, dev_email: Option<String>) -> Result<()> {
-    let config = load_config()?;
+    let config = load_config_selecting(registry_name)?;
     let (name, entry) = config.registry(registry_name)?;
+    require_added(&config, &name)?;
     let http = http()?;
     let session = match dev_email {
         Some(email) => auth::sign_in_emulated(&http, &entry.descriptor, &email)?,
@@ -1535,8 +1978,9 @@ fn cmd_login(registry_name: Option<&str>, dev_email: Option<String>) -> Result<(
 }
 
 fn cmd_logout(registry_name: Option<&str>) -> Result<()> {
-    let config = load_config()?;
+    let config = load_config_selecting(registry_name)?;
     let (name, _) = config.registry(registry_name)?;
+    require_added(&config, &name)?;
     let mut credentials = Credentials::load()?;
     if credentials.sessions.remove(&name).is_some() {
         credentials.save()?;
@@ -1548,9 +1992,9 @@ fn cmd_logout(registry_name: Option<&str>) -> Result<()> {
 }
 
 fn cmd_whoami(registry_name: Option<&str>) -> Result<()> {
-    let config = load_config()?;
+    let config = load_config_selecting(registry_name)?;
     let (name, entry) = config.registry(registry_name)?;
-    match token_for(&http()?, Some(&name), None, &entry.descriptor, true)? {
+    match selected_token(&http()?, &config, &name, &entry.descriptor)? {
         Some(token) => match auth::email_of(&token) {
             Some(email) => println!("{email} (registry \"{name}\")"),
             None => println!(
@@ -1574,8 +2018,14 @@ fn run(cli: Cli) -> Result<()> {
         Command::Uninstall { packages, project } => cmd_uninstall(registry, packages, project.dir),
         Command::List { project } => cmd_list(project.dir),
         Command::Outdated { project } => cmd_outdated(registry, project.dir),
-        Command::Info { package } => cmd_info(registry, &package),
-        Command::Search { query } => cmd_search(registry, query),
+        Command::Info { package, json } => cmd_info(registry, &package, json),
+        Command::Search { query, json } => cmd_search(registry, query, json),
+        Command::Download {
+            spec,
+            output,
+            unpack,
+            json,
+        } => cmd_download(registry, &spec, &output, unpack.as_deref(), json),
         Command::Pack { dir, output } => cmd_pack(&dir, output),
         Command::Publish { path, tag } => cmd_publish(registry, &path, tag.as_deref()),
         Command::Create(args) => cmd_create(registry, args),
