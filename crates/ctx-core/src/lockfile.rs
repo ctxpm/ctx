@@ -11,6 +11,8 @@ use crate::error::{Context, Result, err};
 use crate::registry::VersionInfo;
 
 pub const LOCK_FILE: &str = "ctx.lock";
+/// The version this build writes. Version 1 (no registry per package) is still read.
+pub const LOCKFILE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +28,10 @@ pub struct LockedPackage {
     pub archive_prefix: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<String, String>,
+    /// Address of the registry the package came from. Empty in a version 1 lockfile, where
+    /// every package came from the one registry the command was run against.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub registry: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -39,7 +45,7 @@ pub struct Lockfile {
 impl Default for Lockfile {
     fn default() -> Self {
         Lockfile {
-            lockfile_version: 1,
+            lockfile_version: LOCKFILE_VERSION,
             packages: BTreeMap::new(),
         }
     }
@@ -54,6 +60,7 @@ impl From<&VersionInfo> for LockedPackage {
             artifact: info.artifact.clone(),
             archive_prefix: info.archive_prefix.clone(),
             dependencies: info.dependencies.clone(),
+            registry: String::new(),
         }
     }
 }
@@ -71,9 +78,9 @@ impl Lockfile {
         };
         let lockfile: Lockfile =
             serde_json::from_str(&raw).context(format!("cannot read {}", path.display()))?;
-        if lockfile.lockfile_version != 1 {
+        if !(1..=LOCKFILE_VERSION).contains(&lockfile.lockfile_version) {
             return Err(err(format!(
-                "{} has lockfileVersion {}; this version of ctx understands 1",
+                "{} has lockfileVersion {}; this version of ctx understands up to {LOCKFILE_VERSION}",
                 path.display(),
                 lockfile.lockfile_version
             )));
@@ -81,9 +88,14 @@ impl Lockfile {
         Ok(lockfile)
     }
 
+    /// Writes `ctx.lock`, always in the current version.
     pub fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(LOCK_FILE);
-        let mut contents = serde_json::to_string_pretty(self)?;
+        let current = Lockfile {
+            lockfile_version: LOCKFILE_VERSION,
+            packages: self.packages.clone(),
+        };
+        let mut contents = serde_json::to_string_pretty(&current)?;
         contents.push('\n');
         fs::write(&path, contents).context(format!("cannot write {}", path.display()))
     }
@@ -119,12 +131,14 @@ mod tests {
                     "frontend-standards".to_string(),
                     "^1.0.0".to_string(),
                 )]),
+                registry: "https://registry.example.dev".into(),
             },
         );
         lockfile.save(dir.path()).unwrap();
         let first = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
         assert!(first.ends_with("}\n"));
-        assert!(first.contains("\"lockfileVersion\": 1"));
+        assert!(first.contains("\"lockfileVersion\": 2"));
+        assert!(first.contains("\"registry\": \"https://registry.example.dev\""));
         assert!(!first.contains("archivePrefix"));
 
         let loaded = Lockfile::load(dir.path()).unwrap();
@@ -146,16 +160,36 @@ mod tests {
         assert_eq!(Lockfile::load(dir.path()).unwrap(), Lockfile::default());
         fs::write(
             dir.path().join(LOCK_FILE),
-            r#"{"lockfileVersion":2,"packages":{}}"#,
+            r#"{"lockfileVersion":3,"packages":{}}"#,
         )
         .unwrap();
         assert!(
             Lockfile::load(dir.path())
                 .unwrap_err()
                 .to_string()
-                .contains("lockfileVersion 2")
+                .contains("lockfileVersion 3")
         );
         fs::write(dir.path().join(LOCK_FILE), "garbage").unwrap();
         assert!(Lockfile::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn reads_version_1_and_writes_it_back_as_the_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(LOCK_FILE),
+            r#"{"lockfileVersion":1,"packages":{"base":{"version":"1.0.0","type":"project","integrity":"sha256-abc","artifact":"packages/base/1.0.0/abc.tgz"}}}"#,
+        )
+        .unwrap();
+        let mut lockfile = Lockfile::load(dir.path()).unwrap();
+        assert_eq!(lockfile.packages["base"].registry, "");
+        lockfile.packages.get_mut("base").unwrap().registry = "https://r.example.dev".into();
+        lockfile.save(dir.path()).unwrap();
+        let written = fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
+        assert!(written.contains("\"lockfileVersion\": 2"), "{written}");
+        assert_eq!(
+            Lockfile::load(dir.path()).unwrap().packages["base"].registry,
+            "https://r.example.dev"
+        );
     }
 }

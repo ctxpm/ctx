@@ -50,11 +50,17 @@ impl Person {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.run_with(cwd, args, &[])
+    }
+
+    /// Runs a command with extra environment variables, as a CI job would set them.
+    fn run_with(&self, cwd: &Path, args: &[&str], variables: &[(&str, &str)]) -> Output {
         let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
             .args(args)
             .current_dir(cwd)
             .env("CTX_CONFIG_DIR", self.config.path())
             .env_remove("CTX_TOKEN")
+            .envs(variables.iter().copied())
             .output()
             .expect("cannot run ctx");
         Output {
@@ -582,6 +588,277 @@ fn publish_install_update_and_access() {
             .fails(&public, &["info", &open])
             .contains("was not found")
     );
+
+    // --- Several registries in one project ---------------------------------------------
+    // The emulators serve one project, so the second registry is the same one under
+    // another address. What tells them apart is who is signed in where: Alice at the
+    // first, Bob at the second, each with access to other packages. A package therefore
+    // only installs when it is fetched from the registry it is bound to.
+    let left = format!("left-{id}");
+    let right = format!("right-{id}");
+    let inner = format!("inner-{id}");
+    let alice_email = format!("alice-{id}@example.dev");
+    let bob_email = format!("bob-{id}@example.dev");
+    for (name, dependencies) in [
+        (&left, vec![]),
+        (&inner, vec![]),
+        (&right, vec![(inner.as_str(), "^1.0.0")]),
+    ] {
+        owner.ok(
+            cwd,
+            &[
+                "publish",
+                package(
+                    &sources,
+                    name,
+                    "1.0.0",
+                    &dependencies,
+                    &format!("{name} one\n"),
+                )
+                .to_str()
+                .unwrap(),
+            ],
+        );
+    }
+    owner.ok(cwd, &["access", "grant", &left, &alice_email]);
+    owner.ok(cwd, &["access", "grant", &right, &bob_email]);
+    owner.ok(cwd, &["access", "grant", &inner, &bob_email]);
+
+    let second = work.path().join("second-registry.json");
+    fs::write(
+        &second,
+        read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/emulator-registry.json"))
+            .replace("\"name\": \"local\"", "\"name\": \"second\""),
+    )
+    .unwrap();
+    let second = second.to_str().unwrap();
+
+    let duo = Person::signed_in(&alice_email);
+    duo.ok(cwd, &["registry", "add", second, "--name", "second"]);
+    duo.ok(
+        cwd,
+        &["login", "--registry", "second", "--dev-email", &bob_email],
+    );
+    let registries = duo.ok(cwd, &["registry", "list"]).stdout;
+    assert!(
+        registries.contains("* local") && registries.contains("  second"),
+        "adding a registry does not change the default: {registries}"
+    );
+    assert!(
+        duo.fails(cwd, &["registry", "add", second, "--name", "again"])
+            .contains("already added as \"second\"")
+    );
+
+    let both = work.path().join("both");
+    fs::create_dir_all(&both).unwrap();
+    duo.ok(&both, &["install", &left]);
+    let elsewhere = duo.fails(&both, &["install", &right]);
+    assert!(
+        elsewhere.contains("was not found in the registry"),
+        "registries are not searched in turn: {elsewhere}"
+    );
+    let bound = duo.ok(&both, &["install", &right, "--registry", "second"]);
+    assert!(
+        bound.stdout.contains(&format!("+ {right} 1.0.0"))
+            && bound.stdout.contains(&format!("+ {inner} 1.0.0")),
+        "{}",
+        bound.all()
+    );
+    let both_toml = read(both.join("ctx.toml"));
+    assert!(
+        both_toml.contains("[registries]")
+            && both_toml.contains("registry = \"second\"")
+            && both_toml.contains(&format!("{left} = \"^1.0.0\"")),
+        "{both_toml}"
+    );
+    let both_lock: Value = serde_json::from_str(&read(both.join("ctx.lock"))).unwrap();
+    assert_eq!(both_lock["lockfileVersion"], 2);
+    let from = |name: &str| {
+        both_lock["packages"][name]["registry"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(from(&left), from(&right));
+    assert_eq!(
+        from(&inner),
+        from(&right),
+        "a dependency comes from the registry of the package that needs it"
+    );
+    let listed = duo.ok(&both, &["list"]).stdout;
+    assert!(
+        listed.contains("from local") && listed.contains("from second"),
+        "{listed}"
+    );
+
+    // Updating one package leaves the one from the other registry alone.
+    owner.ok(
+        cwd,
+        &[
+            "publish",
+            package(&sources, &left, "1.1.0", &[], "left one-one\n")
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    assert!(
+        duo.ok(&both, &["outdated"])
+            .stdout
+            .contains(&format!("{left} 1.0.0 -> 1.1.0"))
+    );
+    let moved = duo.ok(&both, &["update", &left]).stdout;
+    assert!(
+        moved.contains(&format!("{left} 1.0.0 -> 1.1.0")) && !moved.contains(&right),
+        "{moved}"
+    );
+    assert!(read(both.join("ctx.toml")).contains("registry = \"second\""));
+
+    // The lockfile alone says where everything comes from.
+    let both_checkout = work.path().join("both-checkout");
+    fs::create_dir_all(&both_checkout).unwrap();
+    fs::copy(both.join("ctx.toml"), both_checkout.join("ctx.toml")).unwrap();
+    fs::copy(both.join("ctx.lock"), both_checkout.join("ctx.lock")).unwrap();
+    duo.ok(&both_checkout, &["install", "--frozen"]);
+    assert_eq!(
+        read(both_checkout.join(format!(".ctx/packages/{inner}/docs/body.md"))),
+        format!("{inner} one\n")
+    );
+    assert_eq!(
+        read(both_checkout.join(format!(".ctx/packages/{left}/docs/body.md"))),
+        "left one-one\n"
+    );
+
+    // Someone who never added the second registry reads it without signing in, and is
+    // told how to change that.
+    let solo = Person::signed_in(&alice_email);
+    let unknown = work.path().join("both-unknown");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::copy(both.join("ctx.toml"), unknown.join("ctx.toml")).unwrap();
+    let hint = solo.fails(&unknown, &["install"]);
+    assert!(
+        hint.contains("is not one you added") && hint.contains("--name second"),
+        "{hint}"
+    );
+    fs::copy(both.join("ctx.lock"), unknown.join("ctx.lock")).unwrap();
+    let frozen_hint = solo.fails(&unknown, &["install", "--frozen"]);
+    assert!(
+        frozen_hint.contains("ctx login --registry second"),
+        "{frozen_hint}"
+    );
+
+    // A lockfile that was made against another registry than ctx.toml names is refused.
+    let rebound = work.path().join("both-rebound");
+    fs::create_dir_all(&rebound).unwrap();
+    fs::copy(both.join("ctx.lock"), rebound.join("ctx.lock")).unwrap();
+    fs::write(
+        rebound.join("ctx.toml"),
+        format!(
+            "[registries]\nsecond = \"{second}\"\n\n[packages]\n{left} = {{ version = \"^1.0.0\", registry = \"second\" }}\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        duo.fails(&rebound, &["install", "--frozen"])
+            .contains("was locked from")
+    );
+
+    // A version 1 lockfile, which names no registries, is read and rewritten.
+    let legacy = work.path().join("legacy");
+    fs::create_dir_all(&legacy).unwrap();
+    duo.ok(&legacy, &["install", &format!("{left}@1.0.0")]);
+    let mut old: Value = serde_json::from_str(&read(legacy.join("ctx.lock"))).unwrap();
+    old["lockfileVersion"] = json!(1);
+    old["packages"][&left]
+        .as_object_mut()
+        .unwrap()
+        .remove("registry");
+    fs::write(legacy.join("ctx.lock"), old.to_string()).unwrap();
+    assert!(
+        duo.ok(&legacy, &["install"])
+            .stdout
+            .contains("Already up to date")
+    );
+    let renewed: Value = serde_json::from_str(&read(legacy.join("ctx.lock"))).unwrap();
+    assert_eq!(renewed["lockfileVersion"], 2);
+    assert_eq!(renewed["packages"][&left]["registry"], from(&left));
+    assert_eq!(renewed["packages"][&left]["version"], "1.0.0");
+
+    // The same lockfile cannot be used with a binding to another registry either.
+    let legacy_rebound = work.path().join("legacy-rebound");
+    fs::create_dir_all(&legacy_rebound).unwrap();
+    fs::write(legacy_rebound.join("ctx.lock"), old.to_string()).unwrap();
+    fs::copy(rebound.join("ctx.toml"), legacy_rebound.join("ctx.toml")).unwrap();
+    assert!(
+        duo.fails(&legacy_rebound, &["install", "--frozen"])
+            .contains("was locked from")
+    );
+
+    // A package stays with the registry it was installed from. Here the whole project
+    // was installed from the second registry; a later update without --registry must not
+    // look for it in the default one.
+    let moved_dir = work.path().join("moved");
+    fs::create_dir_all(&moved_dir).unwrap();
+    fs::write(
+        moved_dir.join("ctx.toml"),
+        format!("[packages]\n{right} = \"^1.0.0\"\n"),
+    )
+    .unwrap();
+    duo.ok(&moved_dir, &["install", "--registry", "second"]);
+    assert!(
+        duo.ok(&moved_dir, &["update"])
+            .stdout
+            .contains("Already up to date"),
+        "the lockfile says where the package comes from"
+    );
+    duo.ok(&moved_dir, &["install"]);
+
+    // The version on disk is not enough: without a record of the archive it came from,
+    // the package is installed again.
+    fs::remove_file(moved_dir.join(".ctx/packages/.ctx-state.json")).unwrap();
+    let again = duo.ok(&moved_dir, &["install"]).stdout;
+    assert!(
+        again.contains(&format!("{right} 1.0.0 (installed again)")),
+        "{again}"
+    );
+    assert!(
+        duo.ok(&moved_dir, &["install"])
+            .stdout
+            .contains("Already up to date")
+    );
+
+    // In CI a token comes from the environment. CTX_TOKEN belongs to the registry the
+    // command names; another registry gets its own variable and never the general one.
+    let duo_credentials: Value =
+        serde_json::from_str(&read(duo.config.path().join("credentials.json"))).unwrap();
+    let bob_token = duo_credentials["sessions"]["second"]["id_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ci = Person::new();
+    ci.ok(cwd, &["registry", "add", second, "--name", "second"]);
+    let ci_project = work.path().join("ci");
+    fs::create_dir_all(&ci_project).unwrap();
+    let named = ci.run_with(
+        &ci_project,
+        &["install", &right, "--registry", "second"],
+        &[("CTX_TOKEN", &bob_token)],
+    );
+    assert!(named.ok, "{}", named.all());
+    let ci_checkout = work.path().join("ci-checkout");
+    fs::create_dir_all(&ci_checkout).unwrap();
+    fs::copy(ci_project.join("ctx.toml"), ci_checkout.join("ctx.toml")).unwrap();
+    let general_only = ci.run_with(&ci_checkout, &["install"], &[("CTX_TOKEN", &bob_token)]);
+    assert!(
+        !general_only.ok && general_only.stderr.contains("ctx login --registry second"),
+        "CTX_TOKEN is for the default registry only: {}",
+        general_only.all()
+    );
+    let own_variable = ci.run_with(
+        &ci_checkout,
+        &["install"],
+        &[("CTX_TOKEN_SECOND", &bob_token)],
+    );
+    assert!(own_variable.ok, "{}", own_variable.all());
 
     // --- An expired session is refreshed without a new login ---------------------------
     let credentials_path = reader.config.path().join("credentials.json");

@@ -29,6 +29,37 @@ pub struct Config {
     pub default_registry: Option<String>,
     #[serde(default)]
     pub registries: BTreeMap<String, RegistryEntry>,
+    /// Set when the user removed the registry that is built into this binary, so that it
+    /// is not added again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub builtin_disabled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Name under which the registry built into a release binary is added.
+pub const BUILTIN_NAME: &str = "public";
+
+fn is_url(source: &str) -> bool {
+    source.starts_with("https://") || source.starts_with("http://")
+}
+
+/// One spelling for the address of a registry, so that two ways of writing the same
+/// address (a trailing slash, a symlinked path) are recognised as one registry.
+pub fn normalise_source(source: &str) -> String {
+    let source = source.trim();
+    if is_url(source) {
+        return source.trim_end_matches('/').to_string();
+    }
+    fs::canonicalize(source)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| source.to_string())
+}
+
+pub fn same_source(a: &str, b: &str) -> bool {
+    normalise_source(a) == normalise_source(b)
 }
 
 /// A signed-in session for one registry.
@@ -138,6 +169,44 @@ impl Config {
     }
 }
 
+impl Config {
+    /// The configured registry with this address, if there is one.
+    pub fn by_source(&self, source: &str) -> Option<(&String, &RegistryEntry)> {
+        let wanted = normalise_source(source);
+        self.registries
+            .iter()
+            .find(|(_, entry)| normalise_source(&entry.source) == wanted)
+    }
+
+    /// Makes sure the registry built into this binary is listed, unless the user removed
+    /// it. `fetch` reads its descriptor and is only called when the entry is missing.
+    /// Returns whether the configuration changed.
+    pub fn ensure_builtin(
+        &mut self,
+        url: &str,
+        fetch: impl FnOnce(&str) -> Result<Descriptor>,
+    ) -> Result<bool> {
+        if self.builtin_disabled
+            || self.by_source(url).is_some()
+            || self.registries.contains_key(BUILTIN_NAME)
+        {
+            return Ok(false);
+        }
+        let descriptor = fetch(url)?;
+        self.registries.insert(
+            BUILTIN_NAME.to_string(),
+            RegistryEntry {
+                source: url.to_string(),
+                descriptor,
+            },
+        );
+        if self.default_registry.is_none() {
+            self.default_registry = Some(BUILTIN_NAME.to_string());
+        }
+        Ok(true)
+    }
+}
+
 /// Sign-in sessions, keyed by registry name. Stored in a file only the owner can read.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Credentials {
@@ -155,5 +224,83 @@ impl Credentials {
             &config_dir()?.join(CREDENTIALS_FILE),
             &serde_json::to_string_pretty(self)?,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUBLIC: &str = "https://registry.example.dev";
+
+    fn descriptor(_: &str) -> Result<Descriptor> {
+        Descriptor::parse(
+            r#"{"schemaVersion":1,"firebase":{"projectId":"p","apiKey":"k","storageBucket":"b"},"api":"https://registry.example.dev/v1"}"#,
+        )
+    }
+
+    fn entry(source: &str) -> RegistryEntry {
+        RegistryEntry {
+            source: source.to_string(),
+            descriptor: descriptor("").unwrap(),
+        }
+    }
+
+    #[test]
+    fn adds_the_builtin_registry_next_to_others_and_only_once() {
+        let mut config = Config::default();
+        config
+            .registries
+            .insert("acme".into(), entry("https://registry.acme.example"));
+        config.default_registry = Some("acme".into());
+
+        assert!(config.ensure_builtin(PUBLIC, descriptor).unwrap());
+        assert_eq!(config.registries[BUILTIN_NAME].source, PUBLIC);
+        assert_eq!(
+            config.default_registry.as_deref(),
+            Some("acme"),
+            "a default the user chose stays"
+        );
+        let never = |_: &str| -> Result<Descriptor> { panic!("must not fetch again") };
+        assert!(!config.ensure_builtin(PUBLIC, never).unwrap());
+    }
+
+    #[test]
+    fn the_builtin_registry_becomes_the_default_when_there_is_none() {
+        let mut config = Config::default();
+        assert!(config.ensure_builtin(PUBLIC, descriptor).unwrap());
+        assert_eq!(config.default_registry.as_deref(), Some(BUILTIN_NAME));
+    }
+
+    #[test]
+    fn leaves_the_builtin_registry_out_when_it_is_known_or_was_removed() {
+        let never = |_: &str| -> Result<Descriptor> { panic!("must not fetch") };
+
+        // Added by an older version under another name, written with a trailing slash.
+        let mut known = Config::default();
+        known
+            .registries
+            .insert("default".into(), entry("https://registry.example.dev/"));
+        assert!(!known.ensure_builtin(PUBLIC, never).unwrap());
+        assert_eq!(known.by_source(PUBLIC).unwrap().0, "default");
+
+        let mut removed = Config {
+            builtin_disabled: true,
+            ..Config::default()
+        };
+        assert!(!removed.ensure_builtin(PUBLIC, never).unwrap());
+        assert!(removed.registries.is_empty());
+    }
+
+    #[test]
+    fn compares_addresses_without_minding_a_trailing_slash() {
+        assert!(same_source(
+            "https://r.example.dev/",
+            "https://r.example.dev"
+        ));
+        assert!(!same_source(
+            "https://r.example.dev",
+            "https://other.example.dev"
+        ));
     }
 }

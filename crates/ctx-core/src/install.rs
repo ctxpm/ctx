@@ -1,6 +1,7 @@
 //! Putting a downloaded package on disk: verify, unpack next to the destination, carry
 //! over local files, then swap directories so a package is never seen half-installed.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,45 @@ pub struct Target {
     pub packages_dir: PathBuf,
     /// Paths relative to a package directory; `*` matches within one path segment.
     pub preserve: Vec<String>,
+}
+
+/// Next to the packages: which archive each installed package was unpacked from. The
+/// version alone does not say that, since two registries can hold the same version.
+pub const STATE_FILE: &str = ".ctx-state.json";
+
+fn read_state(target: &Target) -> BTreeMap<String, String> {
+    fs::read_to_string(target.packages_dir.join(STATE_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Records the archive a package was installed from, or forgets it with `None`.
+fn record(target: &Target, name: &str, integrity: Option<&str>) -> Result<()> {
+    let mut state = read_state(target);
+    match integrity {
+        Some(integrity) => {
+            state.insert(name.to_string(), integrity.to_string());
+        }
+        None => {
+            if state.remove(name).is_none() {
+                return Ok(());
+            }
+        }
+    }
+    let path = target.packages_dir.join(STATE_FILE);
+    if state.is_empty() {
+        return remove_path(&path).context(format!("cannot remove {}", path.display()));
+    }
+    let mut contents = serde_json::to_string_pretty(&state)?;
+    contents.push('\n');
+    fs::write(&path, contents).context(format!("cannot write {}", path.display()))
+}
+
+/// The `sha256-<hex>` of the archive the installed package came from, when it is known.
+/// Packages installed by a version of ctx before 0.3 have none.
+pub fn installed_integrity(target: &Target, name: &str) -> Option<String> {
+    read_state(target).remove(name)
 }
 
 /// Matches one path segment against a pattern in which `*` stands for any run of characters.
@@ -184,7 +224,9 @@ pub fn install(
 
     let _ = remove_path(&staging);
     let _ = remove_path(&retired);
-    result.map(|()| dest)
+    result?;
+    record(target, name, Some(expected_integrity))?;
+    Ok(dest)
 }
 
 /// Removes an installed package. Paths listed in `target.preserve` are left in place, so
@@ -192,6 +234,9 @@ pub fn install(
 /// directory is gone.
 pub fn uninstall(target: &Target, name: &str) -> Result<bool> {
     let dest = target.packages_dir.join(name);
+    if fs::symlink_metadata(&target.packages_dir).is_ok() {
+        record(target, name, None)?;
+    }
     if fs::symlink_metadata(&dest).is_err() {
         return Ok(true);
     }
@@ -274,7 +319,7 @@ mod tests {
         fs::read_dir(&target.packages_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with('.'))
+            .filter(|name| name.starts_with('.') && name != STATE_FILE)
             .collect()
     }
 
@@ -299,6 +344,12 @@ mod tests {
             Some("1.0.0")
         );
         assert_eq!(installed_version(&target, "missing"), None);
+        assert_eq!(
+            installed_integrity(&target, "alpha"),
+            Some(archive::integrity(&bytes)),
+            "which archive is on disk is remembered"
+        );
+        assert_eq!(installed_integrity(&target, "missing"), None);
         assert!(leftovers(&target).is_empty());
     }
 
@@ -492,6 +543,11 @@ mod tests {
         .unwrap();
         assert!(uninstall(&plain, "alpha").unwrap());
         assert!(!plain.packages_dir.join("alpha").exists());
+        assert_eq!(installed_integrity(&plain, "alpha"), None);
+        assert!(
+            !plain.packages_dir.join(STATE_FILE).exists(),
+            "nothing is left behind once the last package is gone"
+        );
         assert!(uninstall(&plain, "alpha").unwrap());
 
         let keeping = target(dir.path(), &["knowledge/.git", ".local"]);

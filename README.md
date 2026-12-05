@@ -88,6 +88,50 @@ dir = "layers"
 preserve = [".local", "*.local.yml"]
 ```
 
+### Several registries
+
+A release build knows one registry from the start, under the name `public`. Add others
+next to it; each has its own sign-in:
+
+```sh
+ctx registry add https://registry.acme.example --name acme
+ctx login --registry acme
+ctx registry list
+ctx install house-style --registry acme          # binds the package to that registry
+```
+
+A project says where a package comes from, by address, so that a colleague or a CI job
+needs no matching names of their own:
+
+```toml
+[registries]
+acme = "https://registry.acme.example"
+
+[packages]
+team-handbook = "^1.0.0"                                  # the default registry
+house-style = { version = "^2.0.0", registry = "acme" }
+```
+
+- A package comes from exactly one registry. Registries are never searched in turn, so a
+  name that exists in two of them cannot be swapped for the other.
+- The dependencies of a package are looked up in the registry the package itself came
+  from. To take one from another registry, list it in `[packages]` with its registry.
+- `ctx.lock` records the registry of every package; `ctx install --frozen` needs nothing
+  else. A lockfile written by 0.2 is read and updated on the next `ctx install`; 0.2 does
+  not read a lockfile written by 0.3.
+- A package stays with the registry it was installed from: a later `ctx update` looks
+  there, also when your default registry has changed since. To move the packages a project
+  does not bind, run `ctx install --registry <name>`.
+- A registry that `ctx.toml` names and you did not add is read without signing in, which
+  shows its public packages only.
+- In CI, `CTX_TOKEN` is sent to one registry only: the one given with `--registry`, else
+  the default. Give a token for another registry as `CTX_TOKEN_<NAME>`, with the name from
+  `[registries]` in upper case and `-` written as `_`: `CTX_TOKEN_ACME`.
+- `ctx` keeps a `.ctx-state.json` next to the installed packages, with the checksum of the
+  archive each one came from. A package without that record is installed again once.
+- `ctx registry remove public` takes the built-in registry out, for machines that may only
+  use a registry of your own. `ctx registry add <its address>` brings it back.
+
 To publish from GitHub Actions without a stored secret, see
 [`docs/publishing-from-ci.md`](docs/publishing-from-ci.md).
 
