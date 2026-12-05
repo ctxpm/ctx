@@ -50,11 +50,17 @@ impl Person {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.run_with(cwd, args, &[])
+    }
+
+    /// Runs a command with extra environment variables, as a CI job would set them.
+    fn run_with(&self, cwd: &Path, args: &[&str], variables: &[(&str, &str)]) -> Output {
         let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
             .args(args)
             .current_dir(cwd)
             .env("CTX_CONFIG_DIR", self.config.path())
             .env_remove("CTX_TOKEN")
+            .envs(variables.iter().copied())
             .output()
             .expect("cannot run ctx");
         Output {
@@ -776,6 +782,83 @@ fn publish_install_update_and_access() {
     assert_eq!(renewed["lockfileVersion"], 2);
     assert_eq!(renewed["packages"][&left]["registry"], from(&left));
     assert_eq!(renewed["packages"][&left]["version"], "1.0.0");
+
+    // The same lockfile cannot be used with a binding to another registry either.
+    let legacy_rebound = work.path().join("legacy-rebound");
+    fs::create_dir_all(&legacy_rebound).unwrap();
+    fs::write(legacy_rebound.join("ctx.lock"), old.to_string()).unwrap();
+    fs::copy(rebound.join("ctx.toml"), legacy_rebound.join("ctx.toml")).unwrap();
+    assert!(
+        duo.fails(&legacy_rebound, &["install", "--frozen"])
+            .contains("was locked from")
+    );
+
+    // A package stays with the registry it was installed from. Here the whole project
+    // was installed from the second registry; a later update without --registry must not
+    // look for it in the default one.
+    let moved_dir = work.path().join("moved");
+    fs::create_dir_all(&moved_dir).unwrap();
+    fs::write(
+        moved_dir.join("ctx.toml"),
+        format!("[packages]\n{right} = \"^1.0.0\"\n"),
+    )
+    .unwrap();
+    duo.ok(&moved_dir, &["install", "--registry", "second"]);
+    assert!(
+        duo.ok(&moved_dir, &["update"])
+            .stdout
+            .contains("Already up to date"),
+        "the lockfile says where the package comes from"
+    );
+    duo.ok(&moved_dir, &["install"]);
+
+    // The version on disk is not enough: without a record of the archive it came from,
+    // the package is installed again.
+    fs::remove_file(moved_dir.join(".ctx/packages/.ctx-state.json")).unwrap();
+    let again = duo.ok(&moved_dir, &["install"]).stdout;
+    assert!(
+        again.contains(&format!("{right} 1.0.0 (installed again)")),
+        "{again}"
+    );
+    assert!(
+        duo.ok(&moved_dir, &["install"])
+            .stdout
+            .contains("Already up to date")
+    );
+
+    // In CI a token comes from the environment. CTX_TOKEN belongs to the registry the
+    // command names; another registry gets its own variable and never the general one.
+    let duo_credentials: Value =
+        serde_json::from_str(&read(duo.config.path().join("credentials.json"))).unwrap();
+    let bob_token = duo_credentials["sessions"]["second"]["id_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ci = Person::new();
+    ci.ok(cwd, &["registry", "add", second, "--name", "second"]);
+    let ci_project = work.path().join("ci");
+    fs::create_dir_all(&ci_project).unwrap();
+    let named = ci.run_with(
+        &ci_project,
+        &["install", &right, "--registry", "second"],
+        &[("CTX_TOKEN", &bob_token)],
+    );
+    assert!(named.ok, "{}", named.all());
+    let ci_checkout = work.path().join("ci-checkout");
+    fs::create_dir_all(&ci_checkout).unwrap();
+    fs::copy(ci_project.join("ctx.toml"), ci_checkout.join("ctx.toml")).unwrap();
+    let general_only = ci.run_with(&ci_checkout, &["install"], &[("CTX_TOKEN", &bob_token)]);
+    assert!(
+        !general_only.ok && general_only.stderr.contains("ctx login --registry second"),
+        "CTX_TOKEN is for the default registry only: {}",
+        general_only.all()
+    );
+    let own_variable = ci.run_with(
+        &ci_checkout,
+        &["install"],
+        &[("CTX_TOKEN_SECOND", &bob_token)],
+    );
+    assert!(own_variable.ok, "{}", own_variable.all());
 
     // --- An expired session is refreshed without a new login ---------------------------
     let credentials_path = reader.config.path().join("credentials.json");

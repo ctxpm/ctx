@@ -38,7 +38,9 @@ pub fn check_origins(
 ) -> Result<()> {
     for (name, package) in &resolution.packages {
         for dependency in package.dependencies.keys() {
-            if bound.contains(dependency) || !resolution.packages.contains_key(dependency) {
+            // A dependency that was left out counts too: it was only looked for in one
+            // registry, and may well exist in the one of its other parent.
+            if bound.contains(dependency) {
                 continue;
             }
             let (Some(parent), Some(child)) = (origin.get(name), origin.get(dependency)) else {
@@ -52,6 +54,40 @@ pub fn check_origins(
         }
     }
     Ok(())
+}
+
+/// Dependencies that were looked up in another registry than the one every package that
+/// needs them came from, with the registry they belong in.
+///
+/// The resolver asks for a dependency on behalf of the first package that needs it. When
+/// that package later moves to a version without the dependency, the answer came from the
+/// wrong place; resolving again with these placements puts it right.
+pub fn misplaced(
+    resolution: &Resolution,
+    origin: &BTreeMap<String, String>,
+    bound: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut parents: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
+    for (name, package) in &resolution.packages {
+        let Some(parent) = origin.get(name) else {
+            continue;
+        };
+        for dependency in package.dependencies.keys() {
+            if !bound.contains(dependency) {
+                parents.entry(dependency).or_default().insert(parent);
+            }
+        }
+    }
+    parents
+        .into_iter()
+        .filter_map(|(dependency, registries)| {
+            let mut registries = registries.into_iter();
+            let (only, None) = (registries.next()?, registries.next()) else {
+                return None;
+            };
+            (origin.get(dependency) != Some(only)).then(|| (dependency.clone(), only.clone()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -448,6 +484,41 @@ mod tests {
         // One registry for all of them is fine too.
         let together = origin(&[("left", "one"), ("right", "one"), ("shared", "one")]);
         check_origins(&resolution, &together, &BTreeSet::new()).unwrap();
+        assert!(misplaced(&resolution, &together, &BTreeSet::new()).is_empty());
+        assert!(
+            misplaced(&resolution, &split, &BTreeSet::new()).is_empty(),
+            "parents that disagree are a conflict, not something to move"
+        );
+
+        // Looked up for a parent that no longer needs it: it belongs with the one that does.
+        let stale = origin(&[("left", "two"), ("right", "two"), ("shared", "one")]);
+        assert_eq!(
+            misplaced(&resolution, &stale, &BTreeSet::new()),
+            BTreeMap::from([("shared".to_string(), "two".to_string())])
+        );
+        assert!(misplaced(&resolution, &stale, &BTreeSet::from(["shared".to_string()])).is_empty());
+    }
+
+    #[test]
+    fn a_left_out_dependency_shared_across_registries_is_refused_too() {
+        // "shared" cannot be seen in the first registry and is left out; the package from
+        // the second registry needs it as well, and there it was never looked for.
+        let mut source = Fake::default()
+            .with("left", "1.0.0", &[("shared", "*")])
+            .with("right", "1.0.0", &[("shared", "*")]);
+        let resolution = resolve(
+            &roots(&[("left", "*"), ("right", "*")]),
+            &mut source,
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(resolution.skipped.len(), 2);
+        let origin: BTreeMap<String, String> =
+            [("left", "one"), ("right", "two"), ("shared", "one")]
+                .iter()
+                .map(|(name, registry)| (name.to_string(), registry.to_string()))
+                .collect();
+        assert!(check_origins(&resolution, &origin, &BTreeSet::new()).is_err());
     }
 
     #[test]

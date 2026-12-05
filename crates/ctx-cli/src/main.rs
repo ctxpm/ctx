@@ -337,9 +337,15 @@ fn fetch_descriptor(source: &str) -> Result<Descriptor> {
 
 /// Loads the configuration and makes sure the built-in registry of a release build is in it.
 fn load_config() -> Result<Config> {
+    load_config_for(true)
+}
+
+/// `needs_registry` is false for commands that only manage the list of registries: those
+/// must work on a machine that cannot reach the built-in one.
+fn load_config_for(needs_registry: bool) -> Result<Config> {
     let mut config = Config::load()?;
     if let Some(url) = builtin_registry() {
-        let alone = config.registries.is_empty();
+        let alone = needs_registry && config.registries.is_empty();
         match config.ensure_builtin(url, fetch_descriptor) {
             Ok(true) => {
                 eprintln!(
@@ -350,7 +356,9 @@ fn load_config() -> Result<Config> {
             Ok(false) => {}
             // Without any registry nothing works; with others, carry on with those.
             Err(error) if alone => return Err(error),
-            Err(error) => eprintln!("warning: cannot add the registry at {url}: {error}"),
+            Err(error) => eprintln!(
+                "warning: cannot add the registry at {url}: {error} (`ctx registry remove {BUILTIN_NAME}` stops ctx from trying)"
+            ),
         }
     }
     Ok(config)
@@ -363,6 +371,16 @@ fn open_registry(selected: Option<&str>) -> Result<Registry> {
     let http = http()?;
     let token = token_for(&http, Some(&name), None, &entry.descriptor, true)?;
     Ok(Registry::new(http, entry.descriptor.clone(), token))
+}
+
+/// An address as a project file wrote it, with a relative file path taken from the
+/// directory of that project.
+fn absolute_source(project_dir: &Path, source: &str) -> String {
+    if is_url(source) || Path::new(source).is_absolute() {
+        source.to_string()
+    } else {
+        project_dir.join(source).to_string_lossy().into_owned()
+    }
 }
 
 /// A registry that is in use by the running command.
@@ -379,6 +397,9 @@ struct Registries {
     http: Client,
     /// `--registry`: stands in for the default registry.
     selected: Option<String>,
+    /// The registry `CTX_TOKEN` is meant for, when that is not the default one: the one
+    /// named with `--registry` while installing packages from it.
+    token_for: Option<String>,
     project_dir: PathBuf,
     /// `[registries]` of the project: its name for a registry, and the address.
     aliases: BTreeMap<String, String>,
@@ -392,6 +413,7 @@ impl Registries {
             config: load_config()?,
             http: http()?,
             selected: selected.map(str::to_string),
+            token_for: None,
             project_dir: dir.to_path_buf(),
             aliases: project.registries.clone(),
             opened: BTreeMap::new(),
@@ -400,11 +422,19 @@ impl Registries {
 
     /// An address as `ctx.toml` wrote it, with a relative file path made absolute.
     fn absolute(&self, source: &str) -> String {
-        if is_url(source) || Path::new(source).is_absolute() {
-            source.to_string()
-        } else {
-            self.project_dir.join(source).to_string_lossy().into_owned()
-        }
+        absolute_source(&self.project_dir, source)
+    }
+
+    /// Whether `CTX_TOKEN` goes to the registry at this normalised address.
+    fn receives_general_token(&self, key: &str) -> bool {
+        let recipient = match &self.token_for {
+            Some(name) => self
+                .config
+                .registry(Some(name))
+                .map(|(_, entry)| normalise_source(&entry.source)),
+            None => self.default_source(),
+        };
+        recipient.is_ok_and(|recipient| recipient == key)
     }
 
     /// Normalised address of the registry for packages that name none.
@@ -441,7 +471,7 @@ impl Registries {
                 .iter()
                 .find(|(_, source)| normalise_source(&self.absolute(source)) == key)
                 .map(|(alias, _)| alias.clone());
-            let selected = self.default_source().is_ok_and(|default| default == key);
+            let selected = self.receives_general_token(&key);
             let opened = match self.config.by_source(&key) {
                 Some((name, entry)) => {
                     let token = token_for(
@@ -531,19 +561,38 @@ struct ProjectSource<'a> {
     registries: &'a mut Registries,
     /// Packages the project binds to a registry, with its normalised address.
     bound: BTreeMap<String, String>,
+    /// Dependencies that an earlier round looked up in the wrong registry, and where
+    /// they belong.
+    placed: BTreeMap<String, String>,
+    /// The registry each package of the project was locked from. A package stays where
+    /// it was installed from, also when the default registry changes later.
+    locked: BTreeMap<String, String>,
     /// Where each package that was looked up came from.
     origin: BTreeMap<String, String>,
 }
 
+impl ProjectSource<'_> {
+    fn source_of(&self, name: &str, requirer: Option<&str>) -> Result<String> {
+        if let Some(source) = self.bound.get(name).or_else(|| self.placed.get(name)) {
+            return Ok(source.clone());
+        }
+        match requirer {
+            Some(requirer) => match self.origin.get(requirer) {
+                Some(source) => Ok(source.clone()),
+                None => self.registries.default_source(),
+            },
+            // --registry moves what the project does not bind; else it stays put.
+            None => match self.locked.get(name) {
+                Some(source) if self.registries.selected.is_none() => Ok(source.clone()),
+                _ => self.registries.default_source(),
+            },
+        }
+    }
+}
+
 impl Source for ProjectSource<'_> {
     fn versions(&mut self, name: &str, requirer: Option<&str>) -> Result<Option<Vec<VersionInfo>>> {
-        let source = match self.bound.get(name) {
-            Some(source) => source.clone(),
-            None => match requirer.and_then(|requirer| self.origin.get(requirer)) {
-                Some(source) => source.clone(),
-                None => self.registries.default_source()?,
-            },
-        };
+        let source = self.source_of(name, requirer)?;
         self.origin.insert(name.to_string(), source.clone());
         self.registries.open(&source)?.registry.versions(name)
     }
@@ -571,11 +620,10 @@ fn apply(
 
     for (name, package) in &wanted.packages {
         let installed = install::installed_version(&target, name);
-        // The same version from another registry is another archive, so look at that too.
-        let same_archive = previous
-            .packages
-            .get(name)
-            .is_none_or(|before| before.integrity == package.integrity);
+        // The same version from another registry is another archive, so the version on
+        // disk is not enough: it has to be the archive the lockfile names.
+        let same_archive = install::installed_integrity(&target, name).as_deref()
+            == Some(package.integrity.as_str());
         if installed.as_deref() == Some(package.version.as_str()) && same_archive {
             continue;
         }
@@ -594,7 +642,7 @@ fn apply(
         )?;
         match installed {
             Some(old) if old == package.version => {
-                println!("  {name} {old} (from another registry)")
+                println!("  {name} {old} (installed again)")
             }
             Some(old) => println!("  {name} {old} -> {}", package.version),
             None => println!("+ {name} {}", package.version),
@@ -638,6 +686,9 @@ fn apply(
     Ok(())
 }
 
+/// How often resolving is repeated to put dependencies in the registry of their parents.
+const MAX_PLACEMENT_ROUNDS: usize = 8;
+
 /// Resolves the project's packages and installs the result. `unlock` names the packages
 /// whose pinned versions may move; `None` keeps every pin that still fits.
 fn sync(
@@ -662,19 +713,42 @@ fn sync(
             bound.insert(name.clone(), registries.source_of(wanted)?);
         }
     }
-    let mut source = ProjectSource {
-        registries,
-        bound,
-        origin: BTreeMap::new(),
+    // Where the packages of the project were installed from before.
+    let locked_from: BTreeMap<String, String> = previous
+        .packages
+        .iter()
+        .filter(|(name, package)| {
+            project.packages.contains_key(*name) && !package.registry.is_empty()
+        })
+        .map(|(name, package)| (name.clone(), normalise_source(&package.registry)))
+        .collect();
+    let listed: BTreeSet<String> = project.packages.keys().cloned().collect();
+    let ranges = project.ranges();
+    let options = Options { locked, strict };
+
+    // A dependency is looked up for the first package that needs it. When that turns out
+    // to be the wrong registry in the end, resolve again with it put in the right one.
+    let mut placed: BTreeMap<String, String> = BTreeMap::new();
+    let mut rounds = 0;
+    let (resolution, origin) = loop {
+        let mut source = ProjectSource {
+            registries: &mut *registries,
+            bound: bound.clone(),
+            placed: placed.clone(),
+            locked: locked_from.clone(),
+            origin: BTreeMap::new(),
+        };
+        let resolved = resolve::resolve(&ranges, &mut source, &options);
+        let origin = source.origin;
+        let resolution = resolved.map_err(|error| registries.explain(error))?;
+        let moved = resolve::misplaced(&resolution, &origin, &listed);
+        rounds += 1;
+        if moved.is_empty() || rounds == MAX_PLACEMENT_ROUNDS {
+            break (resolution, origin);
+        }
+        placed.extend(moved);
     };
-    let resolved = resolve::resolve(&project.ranges(), &mut source, &Options { locked, strict });
-    let origin = source.origin;
-    let resolution = resolved.map_err(|error| registries.explain(error))?;
-    resolve::check_origins(
-        &resolution,
-        &origin,
-        &project.packages.keys().cloned().collect(),
-    )?;
+    resolve::check_origins(&resolution, &origin, &listed)?;
     for skipped in &resolution.skipped {
         eprintln!(
             "warning: left out \"{}\" (needed by {}): it does not exist or you do not have access to it",
@@ -699,12 +773,17 @@ fn sync(
 
 /// Binds the packages named on the command line to the registry given with `--registry`,
 /// and lists that registry in the project under the user's name for it.
-fn bind_to_registry(project: &mut Project, config: &Config, registry: &str) -> Result<String> {
+fn bind_to_registry(
+    project: &mut Project,
+    config: &Config,
+    registry: &str,
+    project_dir: &Path,
+) -> Result<String> {
     let (name, entry) = config.registry(Some(registry))?;
     if let Some((alias, _)) = project
         .registries
         .iter()
-        .find(|(_, source)| same_source(source, &entry.source))
+        .find(|(_, source)| same_source(&absolute_source(project_dir, source), &entry.source))
     {
         return Ok(alias.clone());
     }
@@ -718,9 +797,10 @@ fn bind_to_registry(project: &mut Project, config: &Config, registry: &str) -> R
             "ctx.toml already lists a registry \"{name}\" with another address"
         )));
     }
+    // Absolute, so that it means the same from the project directory.
     project
         .registries
-        .insert(name.clone(), entry.source.clone());
+        .insert(name.clone(), normalise_source(&entry.source));
     Ok(name)
 }
 
@@ -759,9 +839,14 @@ fn cmd_install(registry_name: Option<&str>, args: InstallArgs) -> Result<()> {
             }
             let locked_registry = locked.map(|package| package.registry.as_str());
             if let (Some(alias), Some(locked_registry)) = (wanted.registry(), locked_registry) {
-                if !locked_registry.is_empty()
-                    && !same_source(&registries.source_of(wanted)?, locked_registry)
-                {
+                // A version 1 lockfile names no registry: that was the default one.
+                let locked_registry = if locked_registry.is_empty() {
+                    registries.default_source()?
+                } else {
+                    locked_registry.to_string()
+                };
+                let locked_registry = locked_registry.as_str();
+                if !same_source(&registries.source_of(wanted)?, locked_registry) {
                     return Err(err(format!(
                         "ctx.lock does not match ctx.toml: \"{name}\" comes from the registry \"{alias}\" but was locked from {locked_registry}; run `ctx install` without --frozen to update the lockfile"
                     )));
@@ -783,7 +868,12 @@ fn cmd_install(registry_name: Option<&str>, args: InstallArgs) -> Result<()> {
     // of the project keeps resolving against the default registry.
     let (binding, default) = match registry_name {
         Some(registry) if !args.packages.is_empty() => (
-            Some(bind_to_registry(&mut project, &load_config()?, registry)?),
+            Some(bind_to_registry(
+                &mut project,
+                &load_config()?,
+                registry,
+                &dir,
+            )?),
             None,
         ),
         other => (None, other),
@@ -822,6 +912,10 @@ fn cmd_install(registry_name: Option<&str>, args: InstallArgs) -> Result<()> {
     fs::create_dir_all(&dir).context(format!("cannot create {}", dir.display()))?;
 
     let mut registries = Registries::new(default, &project, &dir)?;
+    // A token in CTX_TOKEN was given for the registry that was named, not for the default.
+    if binding.is_some() {
+        registries.token_for = registry_name.map(str::to_string);
+    }
     let lockfile = sync(&mut registries, &dir, &project, args.strict, None)?;
     for name in unpinned {
         if let Some(package) = lockfile.packages.get(&name) {
@@ -901,6 +995,7 @@ fn cmd_list(dir: PathBuf) -> Result<()> {
             config: Config::load()?,
             http: http()?,
             selected: None,
+            token_for: None,
             project_dir: dir.clone(),
             aliases: project.registries.clone(),
             opened: BTreeMap::new(),
@@ -1328,7 +1423,12 @@ fn slug(text: &str) -> String {
 }
 
 fn cmd_registry(command: RegistryCommand) -> Result<()> {
-    let mut config = load_config()?;
+    // Adding a registry must not wait for another one: only fetch the built-in registry
+    // for the commands that show or pick from the list.
+    let mut config = match command {
+        RegistryCommand::Add { .. } | RegistryCommand::Remove { .. } => Config::load()?,
+        _ => load_config_for(false)?,
+    };
     let is_builtin =
         |source: &str| builtin_registry().is_some_and(|builtin| same_source(builtin, source));
     match command {
@@ -1350,6 +1450,8 @@ fn cmd_registry(command: RegistryCommand) -> Result<()> {
             if is_builtin(&source) {
                 config.builtin_disabled = false;
             }
+            // The address identifies the registry from now on, also from another directory.
+            let source = normalise_source(&source);
             config
                 .registries
                 .insert(name.clone(), RegistryEntry { source, descriptor });
@@ -1389,6 +1491,13 @@ fn cmd_registry(command: RegistryCommand) -> Result<()> {
         }
         RegistryCommand::Remove { name } => {
             let Some(removed) = config.registries.remove(&name) else {
+                // The built-in registry can be refused before it was ever reached.
+                if name == BUILTIN_NAME && builtin_registry().is_some() {
+                    config.builtin_disabled = true;
+                    config.save()?;
+                    println!("The built-in registry \"{name}\" will not be added");
+                    return Ok(());
+                }
                 return Err(err(format!("unknown registry \"{name}\"")));
             };
             // Remember the choice, or the built-in registry would be back on the next run.
@@ -1531,7 +1640,7 @@ mod tests {
 
         let mut project = Project::default();
         assert_eq!(
-            bind_to_registry(&mut project, &config, "acme").unwrap(),
+            bind_to_registry(&mut project, &config, "acme", Path::new(".")).unwrap(),
             "acme"
         );
         assert_eq!(project.registries["acme"], "https://registry.acme.example");
@@ -1542,7 +1651,7 @@ mod tests {
             .registries
             .insert("company".into(), "https://registry.acme.example/".into());
         assert_eq!(
-            bind_to_registry(&mut named, &config, "acme").unwrap(),
+            bind_to_registry(&mut named, &config, "acme", Path::new(".")).unwrap(),
             "company"
         );
         assert_eq!(named.registries.len(), 1);
@@ -1551,7 +1660,38 @@ mod tests {
         taken
             .registries
             .insert("acme".into(), "https://elsewhere.example".into());
-        assert!(bind_to_registry(&mut taken, &config, "acme").is_err());
-        assert!(bind_to_registry(&mut Project::default(), &config, "nowhere").is_err());
+        assert!(bind_to_registry(&mut taken, &config, "acme", Path::new(".")).is_err());
+        assert!(
+            bind_to_registry(&mut Project::default(), &config, "nowhere", Path::new(".")).is_err()
+        );
+    }
+
+    #[test]
+    fn a_descriptor_path_in_a_project_is_read_from_the_project_directory() {
+        let work = tempfile::tempdir().unwrap();
+        let project_dir = work.path().join("app");
+        fs::create_dir_all(&project_dir).unwrap();
+        let descriptor_path = project_dir.join("registry.json");
+        let raw = r#"{"schemaVersion":1,"firebase":{"projectId":"p","apiKey":"k","storageBucket":"b"},"api":"https://registry.acme.example/v1"}"#;
+        fs::write(&descriptor_path, raw).unwrap();
+
+        let mut config = Config::default();
+        config.registries.insert(
+            "acme".into(),
+            RegistryEntry {
+                source: descriptor_path.to_string_lossy().into_owned(),
+                descriptor: Descriptor::parse(raw).unwrap(),
+            },
+        );
+        // The project names the same file relative to itself, whatever the working directory.
+        let mut project = Project::default();
+        project
+            .registries
+            .insert("company".into(), "registry.json".into());
+        assert_eq!(
+            bind_to_registry(&mut project, &config, "acme", &project_dir).unwrap(),
+            "company"
+        );
+        assert_eq!(project.registries.len(), 1);
     }
 }
