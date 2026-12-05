@@ -95,6 +95,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Fetch one package from a registry without installing it: no project, no
+    /// dependencies. For tools that place packages themselves
+    Download {
+        /// <name> or <name>@<version or range>
+        spec: String,
+        /// Directory to write <name>-<version>.tgz to
+        #[arg(
+            short,
+            long,
+            value_name = "DIR",
+            default_value = ".",
+            conflicts_with = "unpack"
+        )]
+        output: PathBuf,
+        /// Unpack the package into this directory instead; it must be empty or not exist
+        #[arg(long, value_name = "DIR")]
+        unpack: Option<PathBuf>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Build a package archive from a directory
     Pack {
         dir: PathBuf,
@@ -1468,6 +1489,108 @@ fn cmd_search(registry_name: Option<&str>, query: Option<String>, as_json: bool)
     Ok(())
 }
 
+/// The version of a package a spec asks for: the newest one its range allows. A yanked
+/// version is only taken when it is asked for exactly.
+fn pick_version(
+    name: &str,
+    wanted: Option<&str>,
+    versions: Vec<VersionInfo>,
+) -> Result<VersionInfo> {
+    let range = wanted.map(range::parse).transpose()?;
+    versions
+        .into_iter()
+        .filter(|info| match (&range, wanted) {
+            (Some(range), Some(wanted)) => {
+                range::matches(range, &info.version)
+                    && (!info.yanked || info.version.to_string() == wanted.trim_start_matches('='))
+            }
+            _ => !info.yanked,
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+        .ok_or_else(|| {
+            err(match wanted {
+                Some(wanted) => format!("no version of \"{name}\" matches {wanted}"),
+                None => format!("\"{name}\" has no version that can be downloaded"),
+            })
+        })
+}
+
+fn cmd_download(
+    registry_name: Option<&str>,
+    spec: &str,
+    output: &Path,
+    unpack: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
+    let (name, wanted) = parse_spec(spec)?;
+    let dir = PathBuf::from(".");
+    let project = Project::load(&dir).unwrap_or_default();
+    let mut registries = Registries::new(registry_name, &project, &dir)?;
+    // One registry, as for installing: the one given, else the one this project takes the
+    // package from, else the default. Never the first of several that happens to have it.
+    let source = match sources_for_package(&registries, &dir, &name)?.as_slice() {
+        [only] => only.clone(),
+        _ => registries.default_source()?,
+    };
+    let label = registries.label(&source);
+
+    let fetched = registries.open(&source).and_then(|opened| {
+        let versions = opened.registry.versions(&name)?.ok_or_else(|| {
+            err(format!(
+                "package \"{name}\" was not found in the registry \"{label}\", or you do not have access to it"
+            ))
+        })?;
+        let info = pick_version(&name, wanted.as_deref(), versions)?;
+        let bytes = opened.registry.download(&info.artifact)?;
+        Ok((info, bytes))
+    });
+    let (info, bytes) = fetched.map_err(|error| registries.explain(error))?;
+    if archive::integrity(&bytes) != info.integrity {
+        return Err(err(format!(
+            "the archive of {name}@{} does not match the checksum the registry recorded; nothing was written",
+            info.version
+        )));
+    }
+
+    let (key, path) = match unpack {
+        Some(dest) => {
+            let occupied = fs::read_dir(dest)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+            if occupied || dest.is_file() {
+                return Err(err(format!(
+                    "{} is not empty; unpack into a directory that is empty or does not exist",
+                    dest.display()
+                )));
+            }
+            archive::unpack(&bytes, &info.archive_prefix, dest)?;
+            ("directory", dest.to_path_buf())
+        }
+        None => {
+            fs::create_dir_all(output).context(format!("cannot create {}", output.display()))?;
+            let file = output.join(format!("{name}-{}.tgz", info.version));
+            fs::write(&file, &bytes).context(format!("cannot write {}", file.display()))?;
+            ("archive", file)
+        }
+    };
+
+    if as_json {
+        let mut result = version_json(&info);
+        result["name"] = json!(name);
+        result["registry"] = json!({ "name": label, "address": source });
+        result["archivePrefix"] = json!(info.archive_prefix);
+        result[key] = json!(path.to_string_lossy());
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!(
+            "{name}@{} from \"{label}\" -> {}",
+            info.version,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_pack(dir: &Path, output: Option<PathBuf>) -> Result<()> {
     let (manifest, bytes) = archive::pack(dir)?;
     let output = output
@@ -1912,6 +2035,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::Outdated { project } => cmd_outdated(registry, project.dir),
         Command::Info { package, json } => cmd_info(registry, &package, json),
         Command::Search { query, json } => cmd_search(registry, query, json),
+        Command::Download {
+            spec,
+            output,
+            unpack,
+            json,
+        } => cmd_download(registry, &spec, &output, unpack.as_deref(), json),
         Command::Pack { dir, output } => cmd_pack(&dir, output),
         Command::Publish { path, tag } => cmd_publish(registry, &path, tag.as_deref()),
         Command::Create(args) => cmd_create(registry, args),

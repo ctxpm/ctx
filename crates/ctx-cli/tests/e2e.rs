@@ -938,6 +938,59 @@ fn publish_install_update_and_access() {
         "a registry given by its address is not saved"
     );
 
+    // --- Fetching one package without installing it --------------------------------------
+    // For a tool that places packages itself: no project file, and the dependencies of
+    // the package are not followed (here `right` needs `inner`).
+    let fetch = tempfile::tempdir().unwrap();
+    let fetched: Value = serde_json::from_str(
+        &duo.ok(
+            fetch.path(),
+            &[
+                "download",
+                &right,
+                "--registry",
+                second,
+                "--unpack",
+                "out",
+                "--json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(fetched["version"], "1.0.0");
+    assert_eq!(fetched["registry"]["name"], "second");
+    assert_eq!(fetched["dependencies"][&inner], "^1.0.0");
+    assert!(fetch.path().join("out/manifest.json").is_file());
+    assert!(
+        !fetch.path().join("ctx.toml").exists() && !fetch.path().join("ctx.lock").exists(),
+        "downloading leaves no project behind"
+    );
+    assert!(
+        duo.fails(
+            fetch.path(),
+            &["download", &right, "--registry", second, "--unpack", "out"]
+        )
+        .contains("is not empty")
+    );
+    duo.ok(
+        fetch.path(),
+        &["download", &format!("{right}@^1.0.0"), "--registry", second],
+    );
+    assert!(fetch.path().join(format!("{right}-1.0.0.tgz")).is_file());
+    assert!(
+        duo.fails(
+            fetch.path(),
+            &["download", &format!("{right}@^9.0.0"), "--registry", second]
+        )
+        .contains("matches ^9.0.0")
+    );
+    // Someone who cannot read the package gets nothing, and is told how to sign in.
+    assert!(
+        solo.fails(fetch.path(), &["download", &right, "--registry", second])
+            .contains("was not found")
+    );
+
     // --- An expired session is refreshed without a new login ---------------------------
     let credentials_path = reader.config.path().join("credentials.json");
     let mut credentials: Value = serde_json::from_str(&read(credentials_path.clone())).unwrap();
