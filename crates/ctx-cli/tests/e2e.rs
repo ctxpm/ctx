@@ -921,6 +921,14 @@ fn publish_install_update_and_access() {
     )
     .unwrap();
     assert_eq!(not_added["found"], false, "an answer, not a failure");
+    // Not even the general token goes to an address that was only typed on a command.
+    let with_token = solo.run_with(
+        cwd,
+        &["info", &right, "--registry", second, "--json"],
+        &[("CTX_TOKEN", "not-a-real-token")],
+    );
+    let with_token: Value = serde_json::from_str(&with_token.stdout).unwrap();
+    assert_eq!(with_token["registries"][0]["signedIn"], false);
     assert_eq!(not_added["registries"][0]["signedIn"], false);
     assert!(
         solo.fails(cwd, &["info", &right, "--registry", second])

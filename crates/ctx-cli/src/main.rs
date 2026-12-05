@@ -411,9 +411,19 @@ fn load_config_selecting(selected: Option<&str>) -> Result<Config> {
     Ok(config)
 }
 
-/// The name under which a registry's sign-in is stored; none for one that was not added.
-fn session_name<'a>(config: &Config, name: &'a str) -> Option<&'a str> {
-    (!config.is_transient(name)).then_some(name)
+/// The token for the registry a command was pointed at. A registry that was only given by
+/// its address gets none, not even `CTX_TOKEN`: a secret goes to a registry the user
+/// added, never to an address that merely appeared on a command line.
+fn selected_token(
+    http: &Client,
+    config: &Config,
+    name: &str,
+    descriptor: &Descriptor,
+) -> Result<Option<String>> {
+    if config.is_transient(name) {
+        return Ok(None);
+    }
+    token_for(http, Some(name), None, descriptor, true)
 }
 
 /// Refuses to sign in to, or out of, a registry that was only given by its address.
@@ -431,13 +441,7 @@ fn open_registry(selected: Option<&str>) -> Result<Registry> {
     let config = load_config_selecting(selected)?;
     let (name, entry) = config.registry(selected)?;
     let http = http()?;
-    let token = token_for(
-        &http,
-        session_name(&config, &name),
-        None,
-        &entry.descriptor,
-        true,
-    )?;
+    let token = selected_token(&http, &config, &name, &entry.descriptor)?;
     Ok(Registry::new(http, entry.descriptor.clone(), token))
 }
 
@@ -590,8 +594,10 @@ impl Registries {
                         Some((_, entry)) => entry.descriptor.clone(),
                         None => fetch_descriptor(&key)?,
                     };
-                    let token =
-                        token_for(&self.http, None, alias.as_deref(), &descriptor, selected)?;
+                    // Never the general token: nobody chose this registry as its
+                    // recipient by adding it. Only a token named after the project's
+                    // own alias for it.
+                    let token = token_for(&self.http, None, alias.as_deref(), &descriptor, false)?;
                     let name = alias.as_deref().unwrap_or("<name>");
                     let hint = token.is_none().then(|| {
                         format!(
@@ -1236,17 +1242,22 @@ fn version_json(info: &VersionInfo) -> Value {
 /// does, else every registry the user added.
 fn sources_for_package(registries: &Registries, dir: &Path, name: &str) -> Result<Vec<String>> {
     if registries.selected.is_none() {
+        // What was installed says where it came from; a lockfile of version 1 records no
+        // registry, which means the default one.
         if let Some(locked) = Lockfile::load(dir)
             .ok()
             .and_then(|lockfile| lockfile.packages.get(name).cloned())
-            .filter(|package| !package.registry.is_empty())
         {
-            return Ok(vec![normalise_source(&locked.registry)]);
+            return Ok(vec![if locked.registry.is_empty() {
+                registries.default_source()?
+            } else {
+                normalise_source(&registries.absolute(&locked.registry))
+            }]);
         }
+        // Else what the project asks for: its binding, or the default registry.
         if let Some(wanted) = Project::load(dir)
             .ok()
             .and_then(|project| project.packages.get(name).cloned())
-            .filter(|wanted| wanted.registry().is_some())
         {
             return Ok(vec![registries.source_of(&wanted)?]);
         }
@@ -1276,22 +1287,21 @@ fn cmd_info(registry_name: Option<&str>, name: &str, as_json: bool) -> Result<()
             signed_in: false,
             error: None,
         };
+        // Whether someone is signed in is known once the registry is open, also when
+        // reading from it then fails.
         let read = registries.open(source).and_then(|opened| {
             let registry = &opened.registry;
+            entry.signed_in = registry.is_signed_in();
             let Some(package) = registry.package(name)? else {
-                return Ok((registry.is_signed_in(), None));
+                return Ok(None);
             };
             // Only maintainers can see who maintains a package.
             let maintainers = registry.access(name)?.map(|access| access.maintainers);
             let versions = registry.versions(name)?.unwrap_or_default();
-            Ok((
-                registry.is_signed_in(),
-                Some((package, maintainers, versions)),
-            ))
+            Ok(Some((package, maintainers, versions)))
         });
         match read {
-            Ok((signed_in, result)) => {
-                entry.signed_in = signed_in;
+            Ok(result) => {
                 if let Some((package, maintainers, versions)) = result {
                     found.push(Found {
                         looked: looked.len(),
@@ -1301,7 +1311,7 @@ fn cmd_info(registry_name: Option<&str>, name: &str, as_json: bool) -> Result<()
                     });
                 }
             }
-            Err(error) => unreadable(&mut entry, error, alone && !as_json)?,
+            Err(error) => unreadable(&mut entry, error, alone)?,
         }
         looked.push(entry);
     }
@@ -1340,7 +1350,8 @@ fn cmd_info(registry_name: Option<&str>, name: &str, as_json: bool) -> Result<()
             "package \"{name}\" was not found, or you do not have access to it"
         ))));
     }
-    let several = found.len() > 1;
+    // Where a package is only needs saying when more than one registry was asked.
+    let several = !alone;
     for (index, hit) in found.iter().enumerate() {
         if several {
             if index > 0 {
@@ -1404,12 +1415,12 @@ fn cmd_search(registry_name: Option<&str>, query: Option<String>, as_json: bool)
             signed_in: false,
             error: None,
         };
-        let read = registries
-            .open(source)
-            .and_then(|opened| Ok((opened.registry.is_signed_in(), opened.registry.packages()?)));
+        let read = registries.open(source).and_then(|opened| {
+            entry.signed_in = opened.registry.is_signed_in();
+            opened.registry.packages()
+        });
         match read {
-            Ok((signed_in, packages)) => {
-                entry.signed_in = signed_in;
+            Ok(packages) => {
                 hits.extend(
                     packages
                         .into_iter()
@@ -1421,7 +1432,7 @@ fn cmd_search(registry_name: Option<&str>, query: Option<String>, as_json: bool)
                         .map(|package| (looked.len(), package)),
                 );
             }
-            Err(error) => unreadable(&mut entry, error, alone && !as_json)?,
+            Err(error) => unreadable(&mut entry, error, alone)?,
         }
         looked.push(entry);
     }
@@ -2003,13 +2014,7 @@ fn cmd_logout(registry_name: Option<&str>) -> Result<()> {
 fn cmd_whoami(registry_name: Option<&str>) -> Result<()> {
     let config = load_config_selecting(registry_name)?;
     let (name, entry) = config.registry(registry_name)?;
-    match token_for(
-        &http()?,
-        session_name(&config, &name),
-        None,
-        &entry.descriptor,
-        true,
-    )? {
+    match selected_token(&http()?, &config, &name, &entry.descriptor)? {
         Some(token) => match auth::email_of(&token) {
             Some(email) => println!("{email} (registry \"{name}\")"),
             None => println!(
