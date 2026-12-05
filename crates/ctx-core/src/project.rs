@@ -1,8 +1,12 @@
 //! `ctx.toml`: which packages a directory wants and where they are installed.
 //!
 //! ```toml
+//! [registries]
+//! acme = "https://registry.acme.example"   # other registries this project takes packages from
+//!
 //! [packages]
-//! team-handbook = "^1.0.0"
+//! team-handbook = "^1.0.0"                  # from the default registry
+//! house-style = { version = "^2.0.0", registry = "acme" }
 //!
 //! [install]
 //! dir = ".ctx/packages"          # where packages land, relative to this file
@@ -47,12 +51,67 @@ impl Default for Install {
     }
 }
 
+/// What a project asks of one package: a range, and optionally the registry it comes from.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Wanted {
+    /// `name = "^1.0.0"`: from the default registry.
+    Range(String),
+    /// `name = { version = "^1.0.0", registry = "acme" }`.
+    Detailed {
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry: Option<String>,
+    },
+}
+
+impl Wanted {
+    pub fn new(range: impl Into<String>, registry: Option<&str>) -> Wanted {
+        match registry {
+            Some(registry) => Wanted::Detailed {
+                version: range.into(),
+                registry: Some(registry.to_string()),
+            },
+            None => Wanted::Range(range.into()),
+        }
+    }
+
+    pub fn range(&self) -> &str {
+        match self {
+            Wanted::Range(range) => range,
+            Wanted::Detailed { version, .. } => version,
+        }
+    }
+
+    /// Name of the entry in `[registries]` this package is bound to, if any.
+    pub fn registry(&self) -> Option<&str> {
+        match self {
+            Wanted::Range(_) => None,
+            Wanted::Detailed { registry, .. } => registry.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Project {
+    /// Registries this project takes packages from, by a name of its own choosing. The
+    /// value is the address of the registry, or the path of a descriptor file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registries: BTreeMap<String, String>,
     #[serde(default)]
-    pub packages: BTreeMap<String, String>,
+    pub packages: BTreeMap<String, Wanted>,
     #[serde(default, skip_serializing_if = "is_default_install")]
     pub install: Install,
+}
+
+/// A name for a registry: lower-case letters, digits and "-", starting with a letter or digit.
+pub fn is_registry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// A relative path made of plain names only: no "..", no root, no drive.
@@ -81,11 +140,28 @@ impl Project {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for (name, package_range) in &self.packages {
+        for (name, source) in &self.registries {
+            if !is_registry_name(name) {
+                return Err(err(format!(
+                    "\"{name}\" is not a valid registry name; use lower-case letters, digits and \"-\""
+                )));
+            }
+            if source.trim().is_empty() {
+                return Err(err(format!("registry \"{name}\" has no address")));
+            }
+        }
+        for (name, wanted) in &self.packages {
             if !is_package_name(name) {
                 return Err(err(format!("\"{name}\" is not a valid package name")));
             }
-            range::parse(package_range)?;
+            range::parse(wanted.range())?;
+            if let Some(registry) = wanted.registry() {
+                if !self.registries.contains_key(registry) {
+                    return Err(err(format!(
+                        "\"{name}\" names the registry \"{registry}\", which [registries] does not list"
+                    )));
+                }
+            }
         }
         if !is_contained(&self.install.dir) {
             return Err(err(
@@ -106,6 +182,24 @@ impl Project {
         let path = dir.join(PROJECT_FILE);
         let contents = toml::to_string_pretty(self).context("cannot serialise ctx.toml")?;
         fs::write(&path, contents).context(format!("cannot write {}", path.display()))
+    }
+
+    /// The ranges of the packages, for the resolver.
+    pub fn ranges(&self) -> BTreeMap<String, String> {
+        self.packages
+            .iter()
+            .map(|(name, wanted)| (name.clone(), wanted.range().to_string()))
+            .collect()
+    }
+
+    /// Sets the range of a package and keeps the registry it was bound to.
+    pub fn set_range(&mut self, name: &str, range: impl Into<String>) {
+        let registry = self
+            .packages
+            .get(name)
+            .and_then(|wanted| wanted.registry().map(str::to_string));
+        self.packages
+            .insert(name.to_string(), Wanted::new(range, registry.as_deref()));
     }
 
     /// Absolute directory packages are installed into.
@@ -134,9 +228,7 @@ mod tests {
     fn round_trips_and_omits_default_install_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut project = Project::default();
-        project
-            .packages
-            .insert("team-handbook".into(), "^1.0.0".into());
+        project.set_range("team-handbook", "^1.0.0");
         project.save(dir.path()).unwrap();
         let written = fs::read_to_string(dir.path().join(PROJECT_FILE)).unwrap();
         assert!(written.contains("team-handbook = \"^1.0.0\""));
@@ -160,6 +252,28 @@ mod tests {
     }
 
     #[test]
+    fn reads_and_writes_packages_bound_to_a_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(PROJECT_FILE),
+            "[registries]\nacme = \"https://registry.acme.example\"\n\n[packages]\nteam-handbook = \"^1.0.0\"\nhouse-style = { version = \"^2.0.0\", registry = \"acme\" }\n",
+        )
+        .unwrap();
+        let mut project = Project::load(dir.path()).unwrap();
+        assert_eq!(project.packages["team-handbook"].registry(), None);
+        assert_eq!(project.packages["house-style"].registry(), Some("acme"));
+        assert_eq!(project.ranges()["house-style"], "^2.0.0");
+
+        // A new range keeps the binding; the file reads back the same.
+        project.set_range("house-style", "^2.1.0");
+        assert_eq!(project.packages["house-style"].registry(), Some("acme"));
+        project.save(dir.path()).unwrap();
+        let written = fs::read_to_string(dir.path().join(PROJECT_FILE)).unwrap();
+        assert!(written.contains("team-handbook = \"^1.0.0\""), "{written}");
+        assert_eq!(Project::load(dir.path()).unwrap(), project);
+    }
+
+    #[test]
     fn rejects_paths_that_leave_the_project_and_bad_entries() {
         let dir = tempfile::tempdir().unwrap();
         for contents in [
@@ -168,6 +282,9 @@ mod tests {
             "[install]\npreserve = [\"../x\"]\n",
             "[packages]\n\"Bad Name\" = \"*\"\n",
             "[packages]\nbase = \"^1 || ^2\"\n",
+            "[packages]\nbase = { version = \"*\", registry = \"nowhere\" }\n",
+            "[registries]\n\"Bad Name\" = \"https://r.example.dev\"\n",
+            "[registries]\nacme = \"\"\n",
             "not toml at all [",
         ] {
             fs::write(dir.path().join(PROJECT_FILE), contents).unwrap();

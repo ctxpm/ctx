@@ -19,8 +19,39 @@ use crate::registry::VersionInfo;
 /// Where the resolver gets the versions of a package from.
 pub trait Source {
     /// All versions of `name`, or `None` when the package does not exist or the caller is
-    /// not allowed to see it.
-    fn versions(&mut self, name: &str) -> Result<Option<Vec<VersionInfo>>>;
+    /// not allowed to see it. `requirer` is the name of a package that depends on it, or
+    /// `None` when the project itself asks for it; a source that spans several registries
+    /// uses it to look a dependency up where its parent came from.
+    fn versions(&mut self, name: &str, requirer: Option<&str>) -> Result<Option<Vec<VersionInfo>>>;
+}
+
+/// Checks that every dependency came from the registry of the packages that need it.
+///
+/// `origin` says which registry each resolved package came from. A dependency is looked up
+/// where its parent came from, so two parents from different registries cannot share one
+/// unless the project says where it comes from: the names in `bound` are the packages the
+/// project lists itself.
+pub fn check_origins(
+    resolution: &Resolution,
+    origin: &BTreeMap<String, String>,
+    bound: &BTreeSet<String>,
+) -> Result<()> {
+    for (name, package) in &resolution.packages {
+        for dependency in package.dependencies.keys() {
+            if bound.contains(dependency) || !resolution.packages.contains_key(dependency) {
+                continue;
+            }
+            let (Some(parent), Some(child)) = (origin.get(name), origin.get(dependency)) else {
+                continue;
+            };
+            if parent != child {
+                return Err(err(format!(
+                    "\"{dependency}\" is needed by packages from different registries ({name} comes from {parent}, but \"{dependency}\" was taken from {child}); add \"{dependency}\" to [packages] in ctx.toml to say which registry it comes from"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -149,7 +180,20 @@ pub fn resolve(
         }
 
         if !known.contains_key(&name) {
-            let versions = source.versions(&name)?;
+            // A project's own request decides; else the first package that needs it.
+            let requirer = if wanted
+                .iter()
+                .any(|constraint| constraint.required_by.is_none())
+            {
+                None
+            } else {
+                wanted
+                    .first()
+                    .and_then(|constraint| constraint.required_by.as_deref())
+                    .and_then(|requirer| requirer.split_once('@'))
+                    .map(|(requirer, _)| requirer.to_string())
+            };
+            let versions = source.versions(&name, requirer.as_deref())?;
             known.insert(name.clone(), versions);
         }
         let Some(versions) = known.get(&name).and_then(Option::as_ref) else {
@@ -267,6 +311,7 @@ mod tests {
     struct Fake {
         packages: BTreeMap<String, Vec<VersionInfo>>,
         asked: Vec<String>,
+        requirers: Vec<Option<String>>,
     }
 
     impl Fake {
@@ -288,8 +333,13 @@ mod tests {
     }
 
     impl Source for Fake {
-        fn versions(&mut self, name: &str) -> Result<Option<Vec<VersionInfo>>> {
+        fn versions(
+            &mut self,
+            name: &str,
+            requirer: Option<&str>,
+        ) -> Result<Option<Vec<VersionInfo>>> {
             self.asked.push(name.to_string());
+            self.requirers.push(requirer.map(str::to_string));
             Ok(self.packages.get(name).cloned())
         }
     }
@@ -342,6 +392,62 @@ mod tests {
             resolve(&roots(&[("app", "*")]), &mut source, &Options::default()).unwrap();
         assert_eq!(versions(&resolution), ["app@1.1.0", "base@1.3.0"]);
         assert!(resolution.skipped.is_empty());
+    }
+
+    #[test]
+    fn tells_the_source_who_needs_a_package() {
+        let mut source = Fake::default()
+            .with("app", "1.0.0", &[("base", "*"), ("shared", "*")])
+            .with("base", "1.0.0", &[])
+            .with("shared", "1.0.0", &[]);
+        resolve(
+            &roots(&[("app", "*"), ("shared", "*")]),
+            &mut source,
+            &Options::default(),
+        )
+        .unwrap();
+        let asked: BTreeMap<_, _> = source.asked.iter().zip(&source.requirers).collect();
+        assert_eq!(asked[&"app".to_string()], &None);
+        assert_eq!(asked[&"base".to_string()], &Some("app".to_string()));
+        assert_eq!(
+            asked[&"shared".to_string()],
+            &None,
+            "what the project lists itself is the project's request"
+        );
+    }
+
+    #[test]
+    fn refuses_a_dependency_shared_by_packages_from_different_registries() {
+        let mut source = Fake::default()
+            .with("left", "1.0.0", &[("shared", "*")])
+            .with("right", "1.0.0", &[("shared", "*")])
+            .with("shared", "1.0.0", &[]);
+        let resolution = resolve(
+            &roots(&[("left", "*"), ("right", "*")]),
+            &mut source,
+            &Options::default(),
+        )
+        .unwrap();
+        let origin = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            entries
+                .iter()
+                .map(|(name, registry)| (name.to_string(), registry.to_string()))
+                .collect()
+        };
+        let split = origin(&[("left", "one"), ("right", "two"), ("shared", "one")]);
+        let error = check_origins(&resolution, &split, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("\"shared\" is needed by packages from different registries")
+                && error.contains("add \"shared\" to [packages]"),
+            "{error}"
+        );
+        // Listed by the project itself, the choice is the project's and that is fine.
+        check_origins(&resolution, &split, &BTreeSet::from(["shared".to_string()])).unwrap();
+        // One registry for all of them is fine too.
+        let together = origin(&[("left", "one"), ("right", "one"), ("shared", "one")]);
+        check_origins(&resolution, &together, &BTreeSet::new()).unwrap();
     }
 
     #[test]
